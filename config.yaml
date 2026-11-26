@@ -1,0 +1,37 @@
+brand:
+  brand_name: Cadim de Live
+  handle: '@cadimdelive'
+  slogan: Um cadim de live todo dia
+  font_family: Montserrat ExtraBold
+  primary_text_color: '#FFFFFF'
+  highlight_color: '#38BDF8'
+  banner_bg_color: '#0D0D0F'
+clips:
+  min_duration_seconds: 61
+  max_duration_seconds: 90
+runtime:
+  notebook_eco_mode: false
+  review_before_upload: true
+  hardware_video: true
+  whisper_model: tiny
+schedule:
+  start_hour: 09:00:00
+  end_hour: '22:30:00'
+  interval_minutes: 30
+  auto_shutdown: false
+editing:
+  cleanup_processed_temp: true
+publishing:
+  platforms:
+  - youtube
+  - tiktok
+  youtube_made_for_kids: false
+  youtube_publisher: api
+  youtube_max_duration_seconds: 60
+  tiktok_publisher: buffer
+  tiktok_media_host: cloudinary
+calibration:
+  kick_vods_limit: 3
+execution_window:
+  start_hour: 05:00:00
+  end_hour: 06:05:00

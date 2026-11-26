@@ -1,0 +1,15 @@
+[Unit]
+Description=Cadim de Live - geração e revisão pelo Telegram
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=%h/cadim-de-live
+ExecStart=%h/cadim-de-live/.venv/bin/python -u %h/cadim-de-live/main.py --telegram-nuvem
+Restart=on-failure
+RestartSec=15
+KillMode=control-group
+UMask=0077
+
+[Install]
+WantedBy=default.target

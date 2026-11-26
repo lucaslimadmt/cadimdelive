@@ -1,0 +1,9 @@
+[Unit]
+Description=Cadim de Live - reposição da fila de publicação a cada hora
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target

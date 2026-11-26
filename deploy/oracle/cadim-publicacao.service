@@ -1,0 +1,8 @@
+[Unit]
+Description=Cadim de Live - agendamento de clipes aprovados
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/cadim-de-live
+ExecStart=%h/cadim-de-live/.venv/bin/python -u %h/cadim-de-live/main.py --agendar
+UMask=0077

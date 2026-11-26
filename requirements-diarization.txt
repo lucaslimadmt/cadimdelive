@@ -1,0 +1,2 @@
+# Opcional para manter um ambiente auxiliar sem alterar o Python do painel.
+-r requirements.txt

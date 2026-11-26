@@ -1,0 +1,52 @@
+channels:
+- name: Coringa
+  platform: kick
+  url: https://kick.com/coringa
+  active: true
+  clips_quota: 2
+  topic_filter: Gta 6
+  calibrated: true
+  preferred_categories: []
+  curation_mode: full
+- name: Stag
+  publication_name: Allan Stag
+  platform: kick
+  url: https://kick.com/allanstag
+  active: true
+  clips_quota: 2
+  calibrated: false
+  streamer_id: cd2212c4e9454e55963107beb1c6a81f
+  presentation:
+    min_duration_seconds: 30
+    max_duration_seconds: 75
+    framing: auto
+  preferred_categories: []
+  curation_mode: full
+- name: GabePeixe
+  publication_name: GabePeixe
+  platform: kick
+  url: https://kick.com/gabepeixe
+  active: true
+  clips_quota: 2
+  calibrated: false
+  streamer_id: 3597620162b944febb3fc8474e9c484f
+  presentation:
+    min_duration_seconds: 20
+    max_duration_seconds: 75
+    framing: auto
+  preferred_categories: []
+  curation_mode: full
+- name: Brabox
+  publication_name: Brabox
+  platform: kick
+  url: https://kick.com/brabox
+  active: true
+  clips_quota: 2
+  calibrated: false
+  streamer_id: 038e75ad69b147908ca5653613e77f8c
+  presentation:
+    min_duration_seconds: 20
+    max_duration_seconds: 75
+    framing: auto
+  preferred_categories: []
+  curation_mode: full

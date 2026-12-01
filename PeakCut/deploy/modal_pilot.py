@@ -12,9 +12,7 @@ import modal
 ROOT = Path(__file__).resolve().parents[1]
 STATE = "/peakcut-pilot"
 APP_SOURCE = "/opt/peakcut"
-MAX_PILOT_HOURS = 16
-MAX_PILOT_SECONDS = MAX_PILOT_HOURS * 3600
-WORKER_TIMEOUT_SECONDS = 6 * 3600
+WORKER_TIMEOUT_SECONDS = 24 * 3600
 PILOT_USAGE_CUTOFF = Decimal("24")
 
 app = modal.App("peakcut-mobile-pilot", tags={"project": "peakcut-mobile"})
@@ -31,7 +29,7 @@ image = (
         "PEAKCUT_ASR_THREADS": "2",
         "PEAKCUT_FETCH_MODEL": "0",
         "PEAKCUT_UPDATE_CHECK": "0",
-        "PEAKCUT_MAX_VIDEO_HOURS": str(MAX_PILOT_HOURS),
+        "PEAKCUT_MAX_VIDEO_HOURS": "0",
     })
 )
 
@@ -44,8 +42,8 @@ def validate_input(url, metadata):
     if metadata["kind"] != "video" or metadata.get("is_live"):
         raise ValueError("O piloto aceita um VOD finalizado.")
     duration = metadata.get("duration")
-    if not duration or not 0 < duration <= MAX_PILOT_SECONDS:
-        raise ValueError(f"Use um VOD com duração confirmada de até {MAX_PILOT_HOURS} horas.")
+    if not duration or duration <= 0:
+        raise ValueError("Use um VOD com duração confirmada.")
 
 
 @app.function(

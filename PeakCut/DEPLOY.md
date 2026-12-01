@@ -63,9 +63,9 @@ Without SMTP on an HTTPS site, no reset emails can be sent.
 ### Mobile pilot
 
 The separate Modal pilot is in `deploy/modal_pilot.py`. It processes one
-finished VOD of up to 16 hours, in Portuguese, and keeps the results in the
-private `peakcut-mobile-pilot` volume. The first long test targets a full
-15-hour VOD with a six-hour execution timeout. It uses the existing PeakCut engine and
+finished VOD in Portuguese without a PeakCut duration cap, and keeps the results
+in the private `peakcut-mobile-pilot` volume. Each task has Modal's maximum
+24-hour execution timeout. It uses the existing PeakCut engine and
 has no connected posting accounts. The installer, mobile queue and Drive
 upload are separate from this worker test.
 

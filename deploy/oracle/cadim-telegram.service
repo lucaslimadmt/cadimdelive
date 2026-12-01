@@ -5,8 +5,10 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 WorkingDirectory=%h/cadim-de-live
+EnvironmentFile=-%h/.config/cadim/render.env
 ExecStart=%h/cadim-de-live/.venv/bin/python -u %h/cadim-de-live/main.py --telegram-nuvem
 Restart=on-failure
+RestartPreventExitStatus=2
 RestartSec=15
 KillMode=control-group
 UMask=0077

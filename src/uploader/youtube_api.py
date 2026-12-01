@@ -28,6 +28,7 @@ from src.uploader.publication import (
     PlatformUnavailable, PublicationReceipt, UploadError, UploadUnconfirmed, description_for,
 )
 from src.utils.atomic_files import atomic_write_text
+from src.utils.cost_policy import require
 from src.utils.paths import PROFILES_DIR
 from src.utils.processes import run_bounded
 
@@ -232,6 +233,7 @@ class YouTubePublisher:
             raise _availability(error) from error
 
     def upload(self, clip: "ReadyClip", slot: datetime, begin: "Callable[[], None]") -> PublicationReceipt:
+        require("youtube", "publish")
         metadata = clip.metadata
         info = metadata.render.media if isinstance(metadata, FinalClip) else metadata.media
         if not (0 < info.width <= info.height and 0 < info.duration <= 60):

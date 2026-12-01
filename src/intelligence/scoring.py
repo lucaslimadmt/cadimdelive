@@ -4,14 +4,14 @@ import re
 from datetime import UTC, datetime
 from math import exp
 from pathlib import Path
+from sqlite3 import Connection
 from typing import Annotated, Literal
 
-from filelock import FileLock
 from pydantic import AwareDatetime, BaseModel, Field, model_validator
 
 from src.intelligence.transcriber import Transcript
 from src.transcriber.speakers import Speakers, VoiceContext
-from src.utils.atomic_files import atomic_write_text
+from src.utils.canonical_state import CanonicalState
 from src.utils.paths import ROOT
 
 CALIBRATION_DIR = ROOT / "data" / "calibration"
@@ -109,41 +109,64 @@ def calibrate(weights: Weights, feedback: Feedback) -> Weights:
 
 
 class CalibrationStore:
-    def __init__(self, directory: Path = CALIBRATION_DIR) -> None:
-        self.directory = directory
+    def __init__(self, directory: Path | None = None, *, database: CanonicalState | None = None) -> None:
+        self.directory = directory if directory is not None else CALIBRATION_DIR
+        self.database = database or CanonicalState(directory / "cadim.sqlite3" if directory is not None else None)
 
-    def _read(self) -> History:
-        path = self.directory / "history.json"
-        return History.model_validate_json(path.read_bytes()) if path.is_file() else History()
+    def import_history(self, connection: Connection) -> None:
+        def migrate() -> None:
+            try:
+                history = History.model_validate_json((self.directory / "history.json").read_bytes())
+            except FileNotFoundError:
+                return
+            for item in history.choices:
+                matches = connection.execute(
+                    "SELECT key FROM clip WHERE substr(key, instr(key, '/') + 1) = ?", (item.clip_id,),
+                ).fetchall()
+                self.record_in(connection, item, clip_key=matches[0][0] if len(matches) == 1 else None)
 
-    def _weights(self, history: History) -> Weights:
-        path = self.directory / "weights.json"
+        self.database.import_once(connection, "feedback_history", migrate)
+
+    def load(self) -> tuple[Weights, History]:
+        with self.database.connect(write=True) as connection:
+            self.import_history(connection)
+            history = History(choices=[Feedback.model_validate_json(payload) for payload, in connection.execute(
+                "SELECT payload FROM feedback WHERE active = 1 ORDER BY sequence",
+            )])
         weights = Weights()
         for item in history.choices:
             weights = calibrate(weights, item)
-        encoded = weights.model_dump_json(indent=2) + "\n"
-        if not path.is_file() or path.read_text(encoding="utf-8") != encoded:
-            atomic_write_text(path, encoded)
-        return weights
+        return weights, history
 
-    def load(self) -> tuple[Weights, History]:
-        self.directory.mkdir(parents=True, exist_ok=True)
-        with FileLock(str(self.directory / "feedback.lock"), timeout=4):
-            history = self._read()
-            return self._weights(history), history
+    def record_in(self, connection: Connection, item: Feedback, *, clip_key: str | None = None,
+                  render_id: str | None = None) -> None:
+        key = clip_key if clip_key is not None else f"legacy/{item.clip_id}"
+        self.database.upsert_clip(connection, key, render_id=render_id)
+        payload = item.model_dump_json()
+        if connection.execute(
+            "SELECT 1 FROM feedback WHERE clip_key = ? AND render_id IS ? AND payload = ?",
+            (key, render_id, payload),
+        ).fetchone() is not None:
+            return
+        connection.execute("UPDATE feedback SET active = 0 WHERE external_clip_id = ?", (item.clip_id,))
+        connection.execute(
+            "INSERT INTO feedback(clip_key, render_id, external_clip_id, active, payload) VALUES (?, ?, ?, 1, ?)",
+            (key, render_id, item.clip_id, payload),
+        )
 
     def record(self, item: Feedback) -> None:
-        self.directory.mkdir(parents=True, exist_ok=True)
-        with FileLock(str(self.directory / "feedback.lock"), timeout=4):
-            history = self._read()
-            history.choices = [old for old in history.choices if old.clip_id != item.clip_id] + [item]
-            atomic_write_text(self.directory / "history.json", history.model_dump_json(indent=2) + "\n")
-            self._weights(history)
+        with self.database.connect(write=True) as connection:
+            self.import_history(connection)
+            self.record_in(connection, item)
+
+    def remove_rejection_in(self, connection: Connection, clip_id: str) -> None:
+        row = connection.execute(
+            "SELECT sequence, payload FROM feedback WHERE external_clip_id = ? AND active = 1", (clip_id,),
+        ).fetchone()
+        if row and not Feedback.model_validate_json(row[1]).approved:
+            connection.execute("UPDATE feedback SET active = 0 WHERE sequence = ?", (row[0],))
 
     def remove_rejection(self, clip_id: str) -> None:
-        self.directory.mkdir(parents=True, exist_ok=True)
-        with FileLock(str(self.directory / "feedback.lock"), timeout=4):
-            history = self._read()
-            history.choices = [item for item in history.choices if item.clip_id != clip_id or item.approved]
-            atomic_write_text(self.directory / "history.json", history.model_dump_json(indent=2) + "\n")
-            self._weights(history)
+        with self.database.connect(write=True) as connection:
+            self.import_history(connection)
+            self.remove_rejection_in(connection, clip_id)

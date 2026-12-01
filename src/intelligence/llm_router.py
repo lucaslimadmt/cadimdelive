@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Iterator
 from base64 import b64encode
-from datetime import datetime, time, timedelta
+from datetime import UTC, datetime, time, timedelta
 import json
 from math import isfinite
 from pathlib import Path
@@ -15,7 +15,10 @@ import httpx
 from loguru import logger
 from pydantic import BaseModel, SecretStr, ValidationError
 
+from src.intelligence.local_inference import local_chat
 from src.utils.config import EnvironmentConfig
+from src.utils.cost_policy import CostBlocked, QuotaStore, QuotaWaiting, allowed, free_openrouter_model, require, zero_pricing
+from src.utils.provider_conflicts import log_conflict
 
 try:
     from httpx2 import ReadTimeout as SDKReadTimeout
@@ -163,6 +166,7 @@ def _gemini_model_order(model: str) -> tuple:
 
 
 def discover_gemini_models(key: str, budget: Callable[[float], float]) -> tuple[str, ...]:
+    require("gemini", "inference")
     params: dict[str, str | int] = {"pageSize": 1000}
     models: set[str] = set()
     seen: set[str] = set()
@@ -186,6 +190,7 @@ def discover_gemini_models(key: str, budget: Callable[[float], float]) -> tuple[
 
 
 def _test_gemini_key(key: str) -> tuple[bool, str]:
+    require("gemini", "inference")
     deadline = monotonic() + KEY_TEST_TIMEOUT
 
     def remaining(maximum: float) -> float:
@@ -238,6 +243,7 @@ def test_keys(env: EnvironmentConfig) -> list[KeyStatus]:
     def check(item: tuple[Provider, int, SecretStr]) -> KeyStatus:
         provider, number, secret = item
         try:
+            require(provider, "inference")
             if provider == "gemini":
                 ok, detail = _test_gemini_key(secret.get_secret_value())
             else:
@@ -245,6 +251,8 @@ def test_keys(env: EnvironmentConfig) -> list[KeyStatus]:
                 response = httpx.get(KEY_URL[provider], headers=header, timeout=KEY_TEST_TIMEOUT)
                 detail = "Autenticada" if response.is_success else f"HTTP {response.status_code}"
                 ok = response.is_success
+        except CostBlocked as error:
+            detail, ok = str(error), False
         except httpx.RequestError:
             detail, ok = "Serviço inacessível", False
         return KeyStatus(provider=provider, number=number, ok=ok, detail=detail)
@@ -257,6 +265,9 @@ def test_keys(env: EnvironmentConfig) -> list[KeyStatus]:
 class LLMRouter:
     def __init__(self, env: EnvironmentConfig, *, heartbeat: Callable[[str], None] | None = None) -> None:
         self.keys = _keys(env)
+        self.keys["openrouter"] = self.keys["openrouter"][:1]
+        self.local_model = env.ollama_model if env.ollama_local_enabled else None
+        self.quota = QuotaStore()
         self.indices = dict.fromkeys(self.keys, 0)
         self.heartbeat = heartbeat
         self._groq_catalogs: dict[int, set[str] | None] = {}
@@ -335,6 +346,8 @@ class LLMRouter:
                 return [entry for entry in entries if isinstance(entry, dict) and isinstance(entry.get("id"), str)]
         except (httpx.HTTPError, ValueError, AttributeError) as error:
             detail = f"HTTP {error.response.status_code}" if isinstance(error, httpx.HTTPStatusError) else type(error).__name__
+            if _status(error) == 409:
+                log_conflict(provider, "models.list", "catalog_conflict")
             logger.warning("IA | {} | catálogo de modelos indisponível ({})", provider, detail)
         return None
 
@@ -359,6 +372,8 @@ class LLMRouter:
                         )
                     except (httpx.HTTPError, TimeoutError, ValueError, TypeError, AttributeError) as error:
                         status = _status(error)
+                        if status == 409:
+                            log_conflict(provider, "models.list", "catalog_conflict")
                         action = self._gemini_failure(position, error, status)
                         detail = f"HTTP {status}" if status else type(error).__name__
                         logger.warning("IA | gemini | chave {} | catálogo indisponível: {}{}",
@@ -377,7 +392,7 @@ class LLMRouter:
             for entry in self._free_catalog[1]:
                 model = entry["id"]
                 architecture = entry.get("architecture") or {}
-                if (model.endswith(":free")
+                if (free_openrouter_model(model) and model != OPENROUTER_FREE and zero_pricing(entry.get("pricing"))
                         and modality in (architecture.get("input_modalities") or ["text"])
                         and "text" in (architecture.get("output_modalities") or ["text"])):
                     candidates[model] = next((index for index, family in enumerate(families)
@@ -387,6 +402,9 @@ class LLMRouter:
     def _request(self, provider: Provider, model: str, key: str, prompt: str,
                  schema: type[BaseModel], videos: tuple[Path, ...], timeout: float, task: Task, *,
                  images: tuple[Path, ...] = ()) -> str:
+        require(provider, "inference")
+        if provider == "openrouter" and not free_openrouter_model(model):
+            raise CostBlocked("R$0 | modelo OpenRouter fora da lista gratuita.")
         if provider == "gemini":
             from google import genai
             from google.genai import types
@@ -428,6 +446,7 @@ class LLMRouter:
                 payload["reasoning_effort"] = "low"
         else:
             payload["max_tokens"] = 3072 if task == "mapping" else 4096
+            payload["provider"] = {"max_price": {"prompt": 0, "completion": 0, "request": 0, "image": 0}}
         response = httpx.post(CHAT_URL[provider] + "/chat/completions",
                               headers={"Authorization": f"Bearer {key}"}, json=payload, timeout=timeout)
         response.raise_for_status()
@@ -436,6 +455,21 @@ class LLMRouter:
     def ask(self, task: Task, prompt: str, schema: type[Result], *,
             videos: tuple[Path, ...] = (), images: tuple[Path, ...] = (),
             budget: Callable[[float], float] | None = None) -> Result:
+        try:
+            return self._ask_remote(task, prompt, schema, videos=videos, images=images, budget=budget)
+        except (RouterError, QuotaWaiting):
+            if not self.local_model or images or videos or task == "vision":
+                raise
+            try:
+                timeout = budget(30) if budget else 30
+                return schema.model_validate_json(local_chat(self.local_model, prompt, schema, timeout))
+            except (httpx.HTTPError, CostBlocked, ValidationError, KeyError, TypeError, AttributeError, ValueError) as error:
+                logger.info("IA | Ollama local indisponível ({})", type(error).__name__)
+            raise
+
+    def _ask_remote(self, task: Task, prompt: str, schema: type[Result], *,
+                    videos: tuple[Path, ...], images: tuple[Path, ...],
+                    budget: Callable[[float], float] | None) -> Result:
         if videos and (task not in {"vision", "editorial"} or len(videos) > VISION_BATCH_SIZE
                        or sum(v.stat().st_size for v in videos) > 12_000_000):
             raise ValueError(f"Lotes de visão aceitam até {VISION_BATCH_SIZE} prévias e 12 MB.")
@@ -455,7 +489,8 @@ class LLMRouter:
             def editorial_budget(seconds: float) -> float:
                 remaining = min(seconds, deadline - monotonic())
                 if remaining <= 0:
-                    raise RouterError("Tempo limite deste bloco de curadoria atingido.")
+                    details = " | ".join(failures[-4:])
+                    raise RouterError("Tempo limite deste bloco de curadoria atingido." + (f" {details}" if details else ""))
                 return parent_budget(remaining) if parent_budget else remaining
 
             budget = editorial_budget
@@ -467,6 +502,11 @@ class LLMRouter:
             keys = self.keys[provider]
             if not keys:
                 continue
+            if not allowed(provider, "inference"):
+                failures.append(f"{provider}: bloqueado pela política R$0")
+                continue
+            if provider == "openrouter":
+                self.quota.check(provider)
             blocked_keys = [self._key_block(provider, position) for position in range(len(keys))]
             if all(blocked_keys):
                 failures.append(f"{provider}: todas as chaves em pausa ou indisponíveis")
@@ -501,6 +541,12 @@ class LLMRouter:
                         return schema.model_validate_json(response)
                     except Exception as error:
                         status = _status(error)
+                        if status == 409:
+                            category = "inline_conflict" if provider == "gemini" and (videos or images) else "request_conflict"
+                            log_conflict(provider, "generateContent" if provider == "gemini" else "chat/completions", category)
+                        if provider == "openrouter" and status == 429 and not _upstream_rate_limit(error):
+                            delay = min(30 * 86400, max(_retry_seconds(error), 86400 if _daily_quota(error) else 65))
+                            raise self.quota.defer(provider, datetime.now(UTC) + timedelta(seconds=delay)) from None
                         if status is None and not isinstance(
                             error, (*READ_TIMEOUTS, httpx.HTTPError, ValidationError, KeyError, ValueError),
                         ):
@@ -513,7 +559,11 @@ class LLMRouter:
                         if not upstream_limit:
                             if action := self._key_failure(provider, position, error, status):
                                 detail += f" · {action}"
-                        pause_model = upstream_limit or isinstance(error, (ValidationError, KeyError)) or status in {400, 502, 503, 504}
+                        payment_block = provider == "openrouter" and status == 402
+                        pause_model = (upstream_limit or payment_block or isinstance(error, (ValidationError, KeyError))
+                                       or status in {400, 409, 502, 503, 504})
+                        if payment_block:
+                            detail += " · solicitação recusada com teto R$0"
                         if pause_model:
                             wait = max(MODEL_COOLDOWN, _retry_seconds(error))
                             self._model_cooldown[model_key] = monotonic() + wait

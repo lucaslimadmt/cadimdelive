@@ -134,6 +134,21 @@ class VoiceprintsTest(TestCase):
                 self.assertEqual(confirmed.label(1, 6), "STREAMER")
                 self.assertIsNone(confirmed.suggestion)
 
+    def test_skips_windows_without_speech_after_the_voice_reference_search(self):
+        audio = _wave(5)
+        progress = []
+        job = VoiceJob(audio=[(Path("fixture.m4a"), 0, 1440)], segments=[(962, 964)],
+                       profile=Path("inexistente.npy"))
+        with (patch.object(speakers, "_decode", return_value=audio) as decode,
+              patch.object(speakers, "_vad", return_value=[(0, len(audio))]),
+              patch.object(speakers, "_encoder"),
+              patch.object(speakers, "_suggestion", return_value=None) as suggestion):
+            result = speakers._analyse(job, Path("ffmpeg.exe"), progress.append)
+        self.assertEqual([call.args[2] for call in decode.call_args_list], [0, 240, 480, 960])
+        self.assertEqual(suggestion.call_count, 3)
+        self.assertEqual([(turn.start, turn.end) for turn in result.turns], [(962, 964)])
+        self.assertEqual(progress, [i / 6 for i in range(1, 7)])
+
     def test_reference_change_invalidates_speaker_cache(self):
         transcript = Transcript(language="pt", segments=[SpeechSegment(start=0, end=4, text="fala", words=[])])
         with TemporaryDirectory(dir="temp") as scratch:

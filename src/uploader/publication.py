@@ -3,6 +3,9 @@
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
+from unicodedata import normalize
+
+from src.intelligence.curator import clean_event_title
 
 if TYPE_CHECKING:
     from src.uploader.scheduler import ReadyClip
@@ -37,17 +40,32 @@ class UploadUnconfirmed(UploadError):
         self.receipt = receipt
 
 
-def description_for(clip: "ReadyClip") -> str:
+def description_for(clip: "ReadyClip", *, platform: Literal["youtube", "tiktok"] = "youtube") -> str:
     metadata = clip.metadata
-    tags = [tag for tag in metadata.hashtags if tag.casefold() not in metadata.description.casefold().split()]
+    name = clip.publication_name or metadata.source.vod.channel
+    game = _clip_game(clip)
+    context = " · ".join(part for part in (name, game) if part)
+
+    def hashtag(label: str) -> str:
+        return "#" + re.sub(r"[^a-zA-Z0-9]", "", normalize("NFKD", label))
+
+    tags = [hashtag(name), *([hashtag(game)] if game else []), "#CadimDeLive", "#Cortes"]
+    tags += ["#FYP", *metadata.hashtags] if platform == "tiktok" else [*metadata.hashtags, "#Shorts"]
+    unique = {tag.casefold(): tag for tag in reversed(tags) if len(tag) > 1}
+    ordered = [unique.pop(tag.casefold()) for tag in tags if tag.casefold() in unique]
+    if platform == "tiktok":
+        ordered = ordered[:5]
     vod_url = str(metadata.source.vod.url)
+    caption = re.sub(rf"(?:(?i:VOD original)\s*:\s*)?{re.escape(vod_url)}(?![\w/?#=&%-])", "", metadata.description)
+    caption = "\n".join(line.strip() for line in re.sub(r"(?<!\w)#[\w]+", "", caption).splitlines()).strip()
+    caption = clean_event_title(caption) if caption else clean_event_title(metadata.title)
     channel_url = getattr(metadata, "channel_url", None)
-    links = [f"VOD original: {vod_url}"]
+    links = []
     if channel_url and channel_url != vod_url:
         links.append(f"Canal: {channel_url}")
     if community := getattr(metadata, "community_clip", None):
         links.append(f"Clipe da comunidade: {community.url}")
-    return "\n\n".join(part for part in (metadata.description, " ".join(tags), "\n".join(links)) if part)
+    return "\n\n".join(part for part in (caption, context, " ".join(ordered), "\n".join(links)) if part)
 
 
 _NON_GAME = {
@@ -103,7 +121,7 @@ def title_for(clip: "ReadyClip") -> str:
     """Monta o título público a partir dos dados já aprovados e da categoria do VOD."""
     vod = clip.metadata.source.vod
     name = _limit(re.sub(r"[<>]", "", clip.publication_name or vod.channel).strip(), 36)
-    title = " ".join(re.sub(r"[<>]", "", clip.metadata.title).split())
+    title = clean_event_title(re.sub(r"[<>]", "", clip.metadata.title))
     game_name = _clip_game(clip)
     game = (" | " + _limit(re.sub(r"[<>]", "", game_name), 35)) if game_name else ""
     labels = rf"(?:{_GTA_LABEL}|{re.escape(game_name)})" if game_name else rf"{_GTA}RP"

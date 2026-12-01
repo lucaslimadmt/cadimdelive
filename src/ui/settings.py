@@ -134,6 +134,9 @@ def show_settings(config: AppConfig, env: EnvironmentConfig) -> None:
             model = st.selectbox("Modelo Whisper", models, index=models.index(config.runtime.whisper_model),
                                  format_func={"tiny": "tiny · mais rápido", "base": "base · equilibrado",
                                               "small": "small · maior precisão"}.__getitem__)
+            cpu_threads = st.number_input("Limite de threads do Whisper em CPU", min_value=0,
+                                          value=config.runtime.whisper_cpu_threads or 0, step=1,
+                                          help="Use 0 para automático. O Modo Notebook ainda aplica seu limite térmico.")
             cli = st.text_input("Executável whisper.cpp (Vulkan)", value=config.runtime.whisper_cpp_path or "",
                                 placeholder="whisper-cli.exe ou main.exe")
             model_path = st.text_input("Pasta dos modelos GGML", value=config.runtime.whisper_cpp_models or "",
@@ -142,6 +145,7 @@ def show_settings(config: AppConfig, env: EnvironmentConfig) -> None:
         if save_location:
             _save({"runtime": {"ffmpeg_location": location.strip() or None, "hardware_video": hardware,
                                "notebook_eco_mode": notebook, "whisper_model": model,
+                               "whisper_cpu_threads": int(cpu_threads) or None,
                                "whisper_cpp_path": cli.strip() or None,
                                "whisper_cpp_models": model_path.strip() or None}})
         try:
@@ -220,7 +224,10 @@ def _publishing_connections(config: AppConfig, env: EnvironmentConfig) -> None:
 def _existing_settings(config: AppConfig) -> None:
     with st.form("legacy-runtime", border=False):
         review = st.checkbox("Revisar antes de transferir", config.runtime.review_before_upload)
-        cleanup = st.checkbox("Apagar brutos após exportação confirmada", config.editing.cleanup_processed_temp)
+        cleanup = st.checkbox("Liberar temporários após preservar as fontes", config.editing.cleanup_processed_temp)
+        speech_subtitles = st.checkbox("Legendas de fala nos novos clipes", config.editing.speech_subtitles)
+        retention = st.number_input("Guardar fonte após publicação ou descarte (dias)", min_value=1, max_value=365,
+                                    value=config.editing.review_retention_days)
         shutdown = st.checkbox("Desligamento da pipeline legada", config.schedule.auto_shutdown, disabled=True,
                                help="A pipeline multimodal termina com o painel disponível para aprovação.")
         a, b = st.columns(2)
@@ -240,7 +247,8 @@ def _existing_settings(config: AppConfig) -> None:
     if submitted:
         _save({
             "runtime": {"review_before_upload": review},
-            "editing": {"cleanup_processed_temp": cleanup},
+            "editing": {"cleanup_processed_temp": cleanup, "speech_subtitles": speech_subtitles,
+                        "review_retention_days": int(retention)},
             "schedule": {"start_hour": start, "end_hour": end, "interval_minutes": int(interval),
                          "auto_shutdown": shutdown},
             "clips": {"min_duration_seconds": int(minimum), "max_duration_seconds": int(maximum)},

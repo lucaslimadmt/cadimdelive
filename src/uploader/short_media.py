@@ -32,6 +32,10 @@ def youtube_media(clip: "ReadyClip", config: "AppConfig") -> Iterator["ReadyClip
         yield clip
         return
 
+    if (clip.duration_seconds - INTRO_SECONDS) / (limit - MUXING_MARGIN - INTRO_SECONDS) > MAX_TEMPO:
+        raise UploadError(f"O clipe excede {limit} s e cortar o excedente perderia o desfecho. "
+                          "Ajuste a janela em Aprovação para incluir a virada dentro do limite.")
+
     with TemporaryDirectory(prefix="cadim-youtube-") as scratch:
         target = Path(scratch).resolve() / "youtube.mp4"
         try:
@@ -66,18 +70,15 @@ def _encode(clip: "ReadyClip", target: Path, tools: MediaTools, limit: int, *, e
     if info.audio_codec is None:
         command += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
         audio = "1:a:0"
-    if tempo <= MAX_TEMPO:
-        intro = INTRO_SECONDS
-        speed = f"{tempo:.8f}"
-        # Repassa a introdução em tempo real e comprime apenas a parte após o gancho.
-        graph = (f"[0:v:0]setpts='if(lt(PTS-STARTPTS,{intro}/TB),PTS-STARTPTS,"
-                 f"{intro}/TB+(PTS-STARTPTS-{intro}/TB)/{speed})'[v];"
-                 f"[{audio}]asplit[a0][a1];[a0]atrim=end={intro},asetpts=PTS-STARTPTS[head];"
-                 f"[a1]atrim=start={intro},asetpts=PTS-STARTPTS,atempo={speed}[tail];"
-                 "[head][tail]concat=n=2:v=0:a=1[a]")
-        command += ["-filter_complex_threads", threads, "-filter_complex", graph, "-map", "[v]", "-map", "[a]"]
-    else:
-        command += ["-map", "0:v:0", "-map", audio]
+    intro = INTRO_SECONDS
+    speed = f"{tempo:.8f}"
+    # Preserva o gancho em tempo real e acelera a história completa.
+    graph = (f"[0:v:0]setpts='if(lt(PTS-STARTPTS,{intro}/TB),PTS-STARTPTS,"
+             f"{intro}/TB+(PTS-STARTPTS-{intro}/TB)/{speed})'[v];"
+             f"[{audio}]asplit[a0][a1];[a0]atrim=end={intro},asetpts=PTS-STARTPTS[head];"
+             f"[a1]atrim=start={intro},asetpts=PTS-STARTPTS,atempo={speed}[tail];"
+             "[head][tail]concat=n=2:v=0:a=1[a]")
+    command += ["-filter_complex_threads", threads, "-filter_complex", graph, "-map", "[v]", "-map", "[a]"]
     command += ["-t", f"{target_duration:.3f}", *encoder_args("libx264", eco=eco), "-threads", threads,
                 "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(target)]
     run_bounded(command, cwd=target.parent, timeout=240, capture=True)

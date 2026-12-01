@@ -49,14 +49,22 @@ def _remove(path: Path, root: Path) -> int:
     if _linked(path) or resolved == root or not resolved.is_relative_to(root):
         raise ValueError("O alvo da limpeza está fora de temp.")
     if path.is_dir():
-        size = temp_size(path)
+        size = sum(_last_link_size(item) for item in _tree(path) if item.is_file())
         rmtree(path)
         return size
     if path.is_file():
-        size = path.stat().st_size
+        size = _last_link_size(path)
         path.unlink()
         return size
     return 0
+
+
+def _last_link_size(path: Path) -> int:
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return 0
+    return stat.st_size if stat.st_nlink <= 1 else 0
 
 
 def _recoverable(folder: Path) -> bool:

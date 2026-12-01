@@ -1,0 +1,14 @@
+[Unit]
+Description=Cadim de Live - fila local de render da VM
+
+[Service]
+Type=simple
+WorkingDirectory=%h/cadim-de-live
+EnvironmentFile=%h/.config/cadim/render.env
+ExecStart=%h/cadim-de-live/.venv/bin/python -u -m src.coordinator.service
+Restart=on-failure
+RestartSec=10
+UMask=0077
+
+[Install]
+WantedBy=default.target

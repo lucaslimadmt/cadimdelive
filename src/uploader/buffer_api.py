@@ -17,6 +17,7 @@ from src.uploader.publication import (
     PlatformUnavailable, PublicationReceipt, UploadError, UploadRejected, UploadUnconfirmed, description_for,
 )
 from src.utils.config import EnvironmentConfig
+from src.utils.cost_policy import CostBlocked, require
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -30,7 +31,9 @@ CHANNEL = """query VerifyChannel($input: ChannelInput!) {
 SCHEDULED_POSTS = """query ScheduledPosts($input: PostsInput!, $first: Int!) {
   posts(input: $input, first: $first) { edges { node { dueAt } } }
 }"""
-ORGANIZATIONS = """query ListOrganizations { account { organizations { id } } }"""
+ORGANIZATIONS = """query ListOrganizations {
+  account { organizations { id limits { channels scheduledPosts } } }
+}"""
 CHANNELS = """query ListChannels($input: ChannelsInput!) {
   channels(input: $input) { id service displayName isDisconnected }
 }"""
@@ -52,6 +55,8 @@ class BufferQueueFull(UploadRejected):
 
 def _graph(api_key: str, query: str, variables: dict | None = None) -> dict:
     try:
+        operation = "connection" if query in {CHANNEL, SCHEDULED_POSTS, ORGANIZATIONS, CHANNELS, POST_STATUS} else "publish"
+        require("buffer", operation)
         response = httpx.post(BUFFER_URL, headers={"Authorization": f"Bearer {api_key}"},
                               json={"query": query, "variables": variables or {}}, timeout=25)
         if response.status_code in {401, 403}:
@@ -60,6 +65,8 @@ def _graph(api_key: str, query: str, variables: dict | None = None) -> dict:
             raise PlatformUnavailable("O Buffer limitou as chamadas. A fila será retomada em outro lote.")
         response.raise_for_status()
         body = response.json()
+    except CostBlocked as error:
+        raise PlatformUnavailable(str(error)) from None
     except (httpx.HTTPError, ValueError) as error:
         raise UploadError(f"Falha na API do Buffer ({type(error).__name__}).") from error
     if not isinstance(body, dict) or body.get("errors") or not isinstance(body.get("data"), dict):
@@ -91,7 +98,29 @@ class BufferPublisher:
         self._checked = False
         self._organization_id: str | None = None
 
+    def _check_publication_policy(self) -> None:
+        try:
+            require("buffer", "publish")
+            require(self._media_host, "storage")
+        except CostBlocked as error:
+            raise PlatformUnavailable(str(error)) from None
+
+    def _verify_free_limits(self, organization_id: str) -> None:
+        account = _graph(self.api_key, ORGANIZATIONS).get("account") or {}
+        try:
+            organization = next(org for org in account["organizations"] if org["id"] == organization_id)
+            limits = organization["limits"]
+            if (type(limits["channels"]) is not int or not 1 <= limits["channels"] <= 3
+                or type(limits["scheduledPosts"]) is not int or limits["scheduledPosts"] != BUFFER_FREE_QUEUE_LIMIT):
+                raise ValueError
+        except (KeyError, StopIteration, TypeError, ValueError):
+            raise PlatformUnavailable("R$0 | O Buffer não confirmou os limites do plano Free para este canal.") from None
+
     def _configure_r2(self) -> None:
+        try:
+            require("r2", "storage")
+        except CostBlocked as error:
+            raise PlatformUnavailable(str(error)) from None
         environment = self._environment
         if not all((environment.r2_account_id, environment.r2_access_key_id, environment.r2_secret_access_key,
                     environment.r2_bucket, environment.r2_public_url)):
@@ -115,6 +144,7 @@ class BufferPublisher:
         )
 
     def check(self) -> str:
+        self._check_publication_policy()
         try:
             channel = _graph(self.api_key, CHANNEL, {"input": {"id": self.channel_id}}).get("channel")
             if not channel or channel.get("service") != "tiktok":
@@ -122,6 +152,10 @@ class BufferPublisher:
             if channel.get("isDisconnected") or channel.get("isLocked") or channel.get("isQueuePaused"):
                 raise PlatformUnavailable("Reconecte a conta TikTok ou retome a fila no Buffer.")
             if self._media_host == "cloudinary":
+                organization_id = channel.get("organizationId")
+                if not isinstance(organization_id, str) or not organization_id:
+                    raise PlatformUnavailable("O Buffer não informou a organização do canal TikTok.")
+                self._verify_free_limits(organization_id)
                 self._cloudinary = CloudinaryHost(self._environment)
                 self._cloudinary.check()
             else:
@@ -182,13 +216,17 @@ class BufferPublisher:
             raise PlatformUnavailable("O MP4 não ficou acessível pelo link público. Confira a hospedagem.") from error
         return url, reference
 
-    def status(self, remote_id: str) -> str:
+    def remote_status(self, remote_id: str) -> str:
         post = _graph(self.api_key, POST_STATUS, {"input": {"id": remote_id}}).get("post")
         if not post or post.get("id") != remote_id or not isinstance(post.get("status"), str):
             raise UploadError("O Buffer não retornou o status da postagem.")
-        return {"sent": "published", "error": "failed"}.get(post["status"], "pending")
+        return post["status"]
+
+    def status(self, remote_id: str) -> str:
+        return {"sent": "published", "error": "failed"}.get(self.remote_status(remote_id), "pending")
 
     def upload(self, clip: "ReadyClip", slot: datetime, begin: "Callable[[], None]") -> PublicationReceipt:
+        self._check_publication_policy()
         if not self._checked:
             self.check()
         try:
@@ -198,7 +236,7 @@ class BufferPublisher:
         if slot <= datetime.now(UTC) + timedelta(minutes=1):
             raise UploadError("O horário ficou próximo demais enquanto o vídeo era hospedado.")
         spec = {
-            "channelId": self.channel_id, "text": f"{clip.publication_title}\n\n{description_for(clip)}"[:2200],
+            "channelId": self.channel_id, "text": f"{clip.publication_title}\n\n{description_for(clip, platform='tiktok')}"[:2200],
             "schedulingType": "automatic", "mode": "customScheduled",
             "dueAt": slot.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z"),
             "assets": [{"video": {"url": url}}],

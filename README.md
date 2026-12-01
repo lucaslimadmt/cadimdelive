@@ -41,7 +41,7 @@ Instale o navegador para agendar ou autenticar pelo painel. No Windows, o agenda
 
 ## Configuração inicial
 
-1. Copie o modelo de variáveis de ambiente. A edição tenta Gemini quando `GEMINI_API_KEY` está preenchida e usa o Ollama como alternativa. Deixe a chave em branco para usar somente o Ollama. `OLLAMA_MODEL` define o modelo local. As variáveis do processo têm precedência sobre o arquivo. O projeto ignora `.env` no Git.
+1. Copie o modelo de variáveis de ambiente. Para a curadoria, configure `OPENROUTER_API_KEYS` ou use `OLLAMA_LOCAL_ENABLED=true` com o Ollama rodando em modo local (`OLLAMA_NO_CLOUD=1`). `OLLAMA_MODEL` define o modelo local. As variáveis do processo têm precedência sobre o arquivo. O projeto ignora `.env` no Git.
 
    ```powershell
    Copy-Item .env.example .env
@@ -66,15 +66,21 @@ Marque as transmissões desejadas e use **Continuar para Gerar Clipes → Curar 
 
 A curadoria reaproveita legendas nativas em português no YouTube e usa Whisper na rota de áudio. O FFmpeg compacta o áudio para a transcrição e o mapa temporal recoloca as falas no relógio do VOD original. O painel acompanha seis etapas, com avanço real de download, posição do replay, progresso da transcrição, lotes de visão e ETA aproximado. Em `temp/<streamer_slug>/<vod_id>/` são mantidos o áudio, a transcrição, o replay indexado por segundo, as prévias leves e os cortes escolhidos. O histórico é atualizado após a análise e os downloads finais.
 
-Em **Gerar Clipes → Editar em 9:16**, o FFmpeg lê os cortes curados locais e exporta MP4 em `1080x1920` com um manifesto JSON em `output/<streamer_slug>/`. A exportação funciona offline. Se você mudar o gancho, execute a edição novamente para atualizar o mesmo clipe. Em **Clipes Gerados**, é possível assistir ao MP4, copiar a legenda e abrir a pasta. Os controles legados continuam em **Controles atuais de execução**.
+A busca editorial usa a fala para descobrir histórias e opiniões. Chat, clipes públicos, picos de reprodução e voz reconhecida direcionam os quadros da análise visual. Jogadas e reações que dependem de imagem passam por confirmação com uma prévia curta. [Curadoria seletiva](docs/fase-seis-triagem.md)
+
+Os cortes confirmados são ajustados a pausas próximas. Só depois o Cadim escreve o gancho, o título e a legenda com base na janela final. Avaliações de cortes parecidos ajudam a ordenar os candidatos que passaram no crivo. [Narrativa e feedback](docs/fase-sete-narrativa.md)
+
+Em **Gerar Clipes → Editar em 9:16**, o FFmpeg exporta os cortes locais que ainda aguardam edição para `output/<streamer_slug>/`, com MP4 de `1080x1920` e manifesto JSON. A exportação funciona offline. Para mudar o gancho de um clipe já exportado, use **Aprovação → Ajustar este clipe**. Em **Clipes Gerados**, é possível assistir ao MP4, copiar a descrição e abrir a pasta.
+
+Na edição automática, o Cadim cruza bordas que permanecem na mesma posição com a presença do rosto ou com a região salva da webcam. Quando o áudio original do VOD está disponível localmente, compara dois pontos do bruto com a referência para confirmar o segundo real em que o download começou. Ambas as técnicas foram adaptadas do [PeakCut](https://github.com/haziqahmedqasmi/PeakCut) sob a [licença MIT](src/editor/PEAKCUT-LICENSE.txt).
 
 Em **Streamers**, os links de cada plataforma e as preferências de enquadramento e duração são salvos no `canais.yaml`. Use **Recorte manual da facecam** para informar posição e tamanho como porcentagens do quadro original. A curadoria multimodal usa o layout confirmado em cada prévia. O recorte manual e a detecção local continuam disponíveis para o fluxo textual. Em **Configurações**, as integrações são armazenadas no `.env`, e a janela de execução é salva separadamente da grade de publicação.
 
 Em **Streamers**, defina as categorias preferidas separadas por vírgula e o modo padrão. Em **Gerar Clipes**, você pode mudar o modo e os termos para cada transmissão. O filtro usa correspondência parcial sem diferenciar maiúsculas e minúsculas. Quando a plataforma fornece capítulos, só os intervalos correspondentes passam por download, Whisper e Gemini. Sem capítulos, o painel usa a categoria geral do VOD. Se ela não bater, use **Rodar este item em Live completa**.
 
-Em **Configurações → Status do Sistema Local**, você pode verificar o encoder e o motor Whisper e escolher o modelo `tiny`, `base` ou `small`. O FFmpeg testa AMD AMF e NVIDIA NVENC antes de usar o dispositivo, com fallback para libx264. A curadoria usa todos os processadores lógicos quando roda em CPU. Para usar Vulkan, configure um `whisper-cli.exe` com suporte Vulkan e tenha o arquivo `ggml-<modelo>.bin` na pasta `models` ao lado do executável ou no caminho informado no painel. [Documentação do whisper.cpp](https://github.com/ggml-org/whisper.cpp#vulkan-support)
+Em **Configurações → Status do Sistema Local**, você pode verificar o encoder e o motor Whisper e escolher o modelo `tiny`, `base` ou `small`. O FFmpeg testa AMD AMF e NVIDIA NVENC antes de usar o dispositivo, com fallback para libx264. O campo **Limite de threads do Whisper em CPU** permite ajustar a transcrição para a máquina. Use **0** no painel para voltar à escolha automática. Para usar Vulkan, configure um `whisper-cli.exe` com suporte Vulkan e tenha o arquivo `ggml-<modelo>.bin` na pasta `models` ao lado do executável ou no caminho informado no painel. [Documentação do whisper.cpp](https://github.com/ggml-org/whisper.cpp#vulkan-support)
 
-O FFmpeg também detecta Intel Quick Sync. O faster-whisper da curadoria usa lotes de 16 e prepara o áudio do próximo VOD em paralelo. **Modo Notebook (economia térmica)** limita o Whisper a cerca de 65% das threads lógicas.
+O FFmpeg também detecta Intel Quick Sync. O faster-whisper da curadoria usa lotes de 16 e salva os blocos de transcrição concluídos para retomar se o lote for interrompido. Em modo padrão, a preparação do áudio do próximo VOD pode rodar enquanto o VOD atual é transcrito, mesmo com o replay do chat em andamento. **Modo Notebook (economia térmica)** desliga essa preparação antecipada e limita o Whisper a cerca de 65% das threads lógicas. Os logs registram o tempo de cada etapa. Consulte as [medições da RX 6600 na Fase Cinco](docs/fase-cinco-performance.md).
 
 Para usar a janela de execução com o Agendador de Tarefas do Windows, configure a ação com o Python da `.venv` e os argumentos `main.py --curar-agendado <fila.json>`. A fila pode ser reutilizada de `data/state/filas/`. No horário padrão, novos blocos param às 06:00 (São Paulo). O lote usa o tempo restante para concluir os cortes disponíveis, renderizar e limpar os temporários exportados. Checkpoints e brutos pendentes ficam disponíveis para retomar.
 
@@ -95,7 +101,7 @@ No `canais.yaml`, ative pelo menos um canal com transmissões arquivadas. Use a 
 - `--garimpar` reutiliza perfis válidos e calibra os canais que precisarem. Para cada VOD novo, seleciona até `clips_quota` candidatos sem sobreposição, com a duração configurada. Baixa cada intervalo com até 10 segundos de margem em cada ponta, respeitando os limites do VOD. As margens podem se cruzar. Um VOD curto pode caber inteiro no intervalo com margem.
 - Os arquivos e seus JSONs ficam em `temp/<streamer_slug>/<vod_id>/`. O JSON registra o candidato, o intervalo solicitado à origem e a duração medida. O FFmpeg conserva os quadros-chave do original, portanto o início efetivo pode variar alguns segundos. A leitura de manifestos e fragmentos de preparação faz parte do download.
 - Com `notebook_eco_mode: true`, o garimpo baixa um trecho por vez, limita o vídeo a 480p e pede uma thread de entrada ao FFmpeg. No modo padrão, o teto é de 720p. O código copia os fluxos sem recodificar.
-- O histórico em `data/state/processed_vods.json` registra VODs concluídos com trechos ou sem picos. Falhas ficam pendentes. Uma nova execução retoma o plano já salvo e reutiliza os trechos que têm mídia e metadados completos.
+- O histórico em `data/state/cadim.sqlite3` registra VODs concluídos com trechos ou sem picos. Falhas ficam pendentes. Uma nova execução retoma o plano já salvo e reutiliza os trechos que têm mídia e metadados completos.
 
 O replay precisa estar disponível para leitura. O chat-downloader atende Twitch e YouTube. Se o parser do YouTube falhar antes de emitir mensagens, o garimpo tenta ler a faixa de chat do yt-dlp. Na Kick, usa a interface web de replay do player, sujeita a mudanças e limites do provedor. Se um replay estiver ausente, bloqueado ou temporariamente indisponível, a CLI registra o motivo e segue com o restante do trabalho. [Plataformas do chat-downloader](https://github.com/xenova/chat-downloader) · [Referência da paginação de replay na Kick](https://github.com/75ohmantenna/chat-downloader-fork/blob/master/docs/kick-integration-guide.md)
 
@@ -117,7 +123,7 @@ ollama pull qwen2.5:3b
 O comando lê os pares de mídia e JSON criados pelo garimpo, inclusive de canais que foram pausados depois do download. Também é possível combinar `--garimpar --editar` para executar as duas etapas em ordem.
 
 - O Whisper usa `small` em CPU/int8 no modo eco. No modo padrão, usa `medium` em CUDA/float16 quando disponível e recorre a `base` em CPU/int8 em caso de falha. A primeira execução baixa os pesos para `data/models/`.
-- O Editor Chefe envia a transcrição e o contexto ao Gemini quando há uma chave. Respostas inválidas ou falhas acionam o Ollama local. Com ambos indisponíveis, a transcrição fica salva e o vídeo bruto permanece pendente. Reprovações ficam registradas para evitar repetir a análise.
+- O Editor Chefe legado usa Ollama quando o modo local estiver habilitado. Se o serviço estiver indisponível, a transcrição fica salva e o vídeo bruto permanece pendente. Reprovações ficam registradas para evitar repetir a análise.
 - A decisão aprovada usa offsets relativos ao arquivo bruto. A edição confere os limites de fala e exige duração **maior que 61 s e menor que 90 s** com o padrão. O MP4 final tem 1080×1920, H.264, gancho, assinatura e áudio AAC quando há áudio na origem. A descrição permanece no manifesto para a postagem.
 - A facecam é estimada por um rosto estável em um dos cantos. O MediaPipe usa um modelo pequeno baixado no primeiro uso. Se a detecção não puder ser usada, o vídeo original fica centralizado sobre fundo desfocado. No Windows, o renderizador usa Arial quando a fonte configurada estiver ausente. [Modelo do detector de rostos do MediaPipe](https://developers.google.com/edge/mediapipe/solutions/vision/face_detector#models)
 - Cada MP4 tem um JSON em `output/<streamer_slug>/` com offsets, título, descrição com crédito, hashtags e informações da renderização. Com `editing.cleanup_processed_temp: true`, o bruto e seus arquivos auxiliares são removidos depois que o par final é gravado. Brutos de VODs com garimpo parcial são mantidos até o garimpo concluir.
@@ -151,19 +157,20 @@ O comando lê os pares de mídia e JSON criados pelo garimpo, inclusive de canai
 | `src/ui/` | Painel local Streamlit |
 | `src/utils/` | Configuração e caminhos. Base para logs, limpeza de temporários e desligamento |
 | `data/profiles/` | Perfis JSON de chat calibrados por streamer |
-| `data/state/` | Histórico de VODs, reservas e confirmações em `scheduled_clips.json`, além do log do painel |
+| `data/state/` | Banco local `cadim.sqlite3` com histórico, curadoria, feedback e fila de publicação. A pasta também guarda o log do painel |
 | `temp/` | Arquivos intermediários |
 | `output/` | Clipes renderizados |
+| `data/revision_sources/` | Segmentos com margem e transcrições recortadas, usados para reeditar |
 
 Para cada VOD da Kick ou Twitch, o Cadim prepara até três clipes da comunidade, em ordem de visualizações, além da curadoria própria. Cada trecho precisa corresponder ao relógio do VOD e à janela selecionada. Os cortes duplicados ficam em uma única versão, com preferência pelo clipe da comunidade. O painel e o Telegram mostram a origem e as visualizações antes da aprovação. Na Twitch, preencha **Twitch Client ID** e **Twitch Client Secret** em **Configurações**, ou use `TWITCH_CLIENT_ID` e `TWITCH_CLIENT_SECRET` no `.env`. O YouTube pode acrescentar picos do mapa de **Mais reproduzidos**. [Referência da API de clipes da Twitch](https://dev.twitch.tv/docs/api/reference/clips)
 
-A descoberta prioriza a transcrição em blocos com fala suficiente e usa Groq quando a consulta é só de texto. Quadros ajudam em blocos com poucas falas ou sinais da comunidade. A confirmação em vídeo tenta o Gemini e modelos gratuitos compatíveis do OpenRouter. Após um erro de limite, o Cadim pausa a rota sem esperar por ela para seguir com outros provedores. A análise editorial tem até 20 minutos por VOD em cada tentativa. Ao atingir esse limite, os cortes disponíveis e os blocos analisados ficam salvos para a próxima execução.
+A descoberta prioriza a transcrição em blocos com fala suficiente. Quadros ajudam em blocos com poucas falas ou sinais da comunidade. A análise editorial tem até 20 minutos por VOD em cada tentativa. Os cortes disponíveis e os blocos analisados ficam salvos para a próxima execução.
 
 ## Curadoria multimodal
 
-Cadastre `GEMINI_API_KEYS` em **Configurações → Chaves de API & Integrações**, com chaves separadas por vírgula. **Testar Chaves** verifica cada credencial. As chaves de Groq e OpenRouter são opcionais e permitem continuar as etapas compatíveis quando a cota do Gemini termina. Uma instalação que mantenha só a chave legada `GEMINI_API_KEY` continua no fluxo textual. [Limites do Gemini](https://ai.google.dev/gemini-api/docs/rate-limits)
+Cadastre `OPENROUTER_API_KEYS` em **Configurações → Chaves de API & Integrações**. A curadoria usa a primeira chave e restringe as consultas a modelos gratuitos com preço máximo zero. A confirmação em vídeo exige um modelo gratuito compatível. Quando a cota da conta termina, a curadoria textual pode continuar com o Ollama local. As etapas que dependerem da cota ficam em `WAITING_QUOTA` e podem ser retomadas depois do horário informado. A trava R$0 bloqueia as chamadas e os testes de chave de Gemini e Groq enquanto o Cadim não puder verificar a cobrança. [Política R$0](docs/fase-um-custo-zero.md)
 
-O Gemini lê a transcrição em blocos de 12 minutos com contexto nas divisas, atividade de chat disponível e quadros pontuais. Cada proposta precisa indicar um acontecimento e seu contexto, auge e desfecho. Falas candidatas devem constar na transcrição local. Propostas dependentes da imagem passam por uma conferência em vídeo do momento. O corte respeita as bordas das palavras e a faixa de 20–75 s. O piso editorial é 70 e, em caso de sobreposição, prevalece a maior nota. A quantidade final acompanha os momentos aprovados. O PC pode baixar dois cortes finais em paralelo e o Modo Notebook usa um download por vez. Os resultados salvos permitem retomar a análise.
+A curadoria lê a transcrição em blocos de 12 minutos com contexto nas divisas, atividade de chat disponível e quadros pontuais. Cada proposta precisa indicar um acontecimento e seu contexto, auge e desfecho. Falas candidatas devem constar na transcrição local. Propostas dependentes da imagem passam por uma conferência em vídeo do momento. O corte respeita as bordas das palavras e a faixa de 20–75 s. O piso editorial é 70 e, em caso de sobreposição, prevalece a maior nota. A quantidade final acompanha os momentos aprovados. O PC pode baixar dois cortes finais em paralelo e o Modo Notebook usa um download por vez. Os resultados salvos permitem retomar a análise.
 
 ### Perfil de voz local
 
@@ -173,9 +180,19 @@ Em **Streamers → Perfil de voz do streamer**, envie 15 a 30 segundos de fala l
 
 Os segmentos podem receber `[STREAMER]`, `[PESSOA_PRESENTE]`, `[JOGO_MIDIA]` ou `[INCERTO]`. A distinção de outras vozes depende do contexto da fase. Quando SpeechBrain, Torch ou o modelo estiverem indisponíveis, o log identifica o fallback e guarda energia e pitch dos trechos analisados com identidade `[INCERTO]`. A variação acústica só pontua a voz reconhecida do streamer e, em IRL, pessoas presentes.
 
-Em **Gerar Clipes**, abra o corte bruto para ver o trecho antes da edição. Em **Aprovação**, ajuste as bordas dentro da margem bruta, o título, o gancho, a legenda ou o layout e renderize apenas esse clipe. O ajuste individual tem prioridade sobre o cadastro e a detecção. O layout com webcam reserva 730 px para a câmera e 1190 px para gameplay. O **Full-Cam IRL** preserva a largura da cena com preenchimento escuro. Os motivos de aprovação e rejeição voltam como exemplos para a curadoria.
+Em **Gerar Clipes**, abra o corte bruto para ver o trecho antes da edição. Em **Aprovação → Editar título e descrição**, salve o texto direto no manifesto. Use **Ajustar este clipe** para alterar bordas, gancho ou layout e renderizar apenas esse clipe. O ajuste individual tem prioridade sobre o cadastro e a detecção. O layout com webcam usa 730 px para a câmera e 1190 px para gameplay, com os dois quadros preenchidos e sem distorção. O **Full-Cam IRL** preserva a largura da cena. A descrição acrescenta o nome do streamer, o jogo quando identificado e as hashtags. O YouTube conserva a história inteira na adaptação ao limite. Se a duração exceder o que cabe com aceleração moderada, o clipe aguarda ajuste antes do envio.
 
 **Pipeline completa** usa a fila selecionada ou consulta o conteúdo recente dos canais ativos. A execução termina em **Aprovação** e o agendador exige aprovação manual. Logs individuais ficam em `data/logs/`, com histórico acrescentado em `data/state/painel_execucao.log`. Um VOD com análise incompleta permanece disponível para retomada. A atualização preserva os clipes compatíveis e reaproveita o áudio e a transcrição já salvos.
+
+O painel, a CLI e o Telegram na mesma máquina consultam o mesmo SQLite. A importação dos históricos JSON ocorre uma vez. Para conferir a migração e indexar clipes e checkpoints já existentes com o Cadim parado, execute `.\.venv\Scripts\python.exe -m scripts.migrar_estado`. [Migração e volta para a versão anterior](docs/fase-dois-estado-canonico.md)
+
+Se uma execução for interrompida, abra **Gerar Clipes → Retomar pendências** ou rode `.\.venv\Scripts\python.exe main.py --retomar-pendencias`. A seleção salva pode ser retomada sem voltar ao Dashboard. Depois de uma interrupção abrupta, o trabalho fica disponível quando vencer a reserva da execução anterior, em até um minuto após a última renovação. Pendências de cota seguem o horário registrado. [Retomada e conflitos do Telegram](docs/fase-tres-retomada.md)
+
+### Enquadramento, legendas e espaço
+
+O split mantém a webcam em cima e a largura original do gameplay embaixo. No modo IRL, a cena inteira fica visível. A fala do Cadim começa com legendas desativadas. Para ativá-las, use **Legendas de fala** em **Ajustar este clipe** ou habilite o padrão em **Configurações**. As legendas ficam numa faixa própria e usam os horários salvos na transcrição. O texto que já veio gravado no vídeo continua visível.
+
+O Cadim guarda o trecho bruto com margem, a transcrição desse intervalo e o layout para reedição. Com a limpeza ligada, os áudios e brutos de trabalho de um VOD concluído podem ser removidos de `temp/` depois que todos os cortes estiverem seguros. O padrão é manter as fontes por sete dias depois da publicação ou do descarte em todos os destinos. O MP4 final continua na galeria. [Validação do renderer e política de retenção](docs/fase-quatro-midia.md)
 
 ### Revisão pelo Telegram
 
@@ -186,6 +203,8 @@ Configure o token do bot e o Chat ID em **Configurações**. Abra a conversa do 
 A aba **Aprovação** separa os clipes enviados ao Telegram dos vídeos editados nas últimas 24 horas. Os arquivos antigos continuam disponíveis pela **Galeria**. **Agendados** e **Publicados** acompanham as confirmações das plataformas e têm filtro por streamer.
 
 Você pode aprovar, reservar ou rejeitar outros clipes enquanto um envio está em andamento. O painel salva a decisão e inicia o próximo agendamento quando o atual terminar.
+
+Use `/pendentes` para solicitar um lote de até três prévias e `/status` para acompanhar a fila. Responda diretamente à prévia com `/gancho novo texto`, `/legenda novo texto` ou `/corte +3 -2` para colocar um ajuste em segundo plano. Se um envio ficar sem confirmação, confira o chat antes de usar `/reenviar`. [Revisão no Telegram](docs/fase-oito-telegram.md)
 
 ### Publicação por API
 
@@ -204,10 +223,7 @@ Em **Configurações → Conexões de publicação**, defina a duração máxima
 
 **TikTok pelo Buffer**
 
-1. Conecte a conta TikTok no Buffer e crie uma chave de API. Salve a chave em **Conexões de publicação**. Use **Listar contas do Buffer** e copie o ID da conta correta exibido no log para o campo correspondente. [Autenticação do Buffer](https://developers.buffer.com/guides/authentication.html)
-2. Para testar sem cadastrar cartão, crie uma conta **Cloudinary Free**. No console do Cloudinary, abra **Settings → API Keys** e preencha **Cloud Name**, **Cloudinary API Key** e **Cloudinary API Secret** no Cadim. O plano Free aceita MP4 de até 100 MB. O clipe aprovado fica acessível pelo link enquanto o Buffer aguarda a publicação. Após o Buffer confirmar que publicou, a próxima sincronização remove a cópia temporária no Cloudinary. [Plano Free](https://cloudinary.com/pricing) · [Limites do Cloudinary](https://cloudinary.com/pricing/compare-plans) · [Hospedagem exigida pelo Buffer](https://developers.buffer.com/guides/hosting-media.html)
-3. Selecione **Buffer** e **Cloudinary Free**, habilite o TikTok em **Plataformas de publicação**, verifique a conexão e agende um clipe de teste. Confirme no Buffer a conta e o horário.
-4. Instalações com Cloudflare R2 já configurado podem selecionar **Cloudflare R2** em hospedagem. Nesse caso, use um bucket dedicado com URL pública HTTPS e uma chave S3 limitada ao bucket. Configure uma regra de expiração para o prefixo `cadim/`. [Buckets públicos do R2](https://developers.cloudflare.com/r2/buckets/public-buckets/) · [Expiração de objetos](https://developers.cloudflare.com/r2/buckets/object-lifecycles/)
+Selecione **Buffer** e **Cloudinary Free** em **Configurações → Agendamento de Execução → Conexões de publicação**. **Verificar sessões** confere a conta TikTok, os limites da organização no Buffer e o plano e os créditos do Cloudinary. O Cadim usa até 10 vagas simultâneas no Buffer e confere a franquia antes de hospedar cada MP4. Quando a cota estiver ocupada ou indisponível, o clipe permanece aprovado na fila. O R2 continua bloqueado pela política R$0. As cópias temporárias identificadas pelo Cadim podem ser limpas após a confirmação da publicação. [Fila do Buffer Free](https://support.buffer.com/articles/how-many-posts-can-i-schedule-in-advance-Kmy2IEecqm) · [Créditos do Cloudinary Free](https://cloudinary.com/documentation/billing_and_plans)
 
 Com o Telegram configurado, o agendador avisa sobre confirmações, falhas de conexão e postagens verificadas em execuções seguintes. O Agendador de Tarefas do Windows pode repor a fila de hora em hora com o PC ligado e uma sessão do Windows aberta.
 
@@ -217,8 +233,6 @@ Responda ao vídeo com `/aprovar motivo` para agendar, `/reservar` para guardar 
 
 `Aprovar` procura horários do mesmo dia na janela configurada. O Cadim preserva os horários já reservados e, se necessário, reduz o intervalo preferido até 10 minutos. Prioridades que não couberem continuam pendentes para revisão no painel. O estoque de reserva oferece os clipes por nota decrescente depois das prioridades e pode ocupar vagas em dias seguintes.
 `.venv\Scripts\python.exe main.py --agendar` verifica ambas as filas, inclusive quando não há live.
-No TikTok pelo Buffer Free, o Cadim aceita lotes de qualquer tamanho e mantém os clipes excedentes
-na fila local até surgir espaço entre os dez agendamentos simultâneos do canal.
 
 Para habilitar a reposição automática no Windows com o usuário conectado, execute
 `powershell -File .\configurar_agenda_diaria.ps1 -Horario 07:30` uma vez. A tarefa roda de hora em

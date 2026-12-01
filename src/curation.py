@@ -4,6 +4,7 @@ import subprocess
 from collections.abc import Callable
 from functools import partial as bind
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout, as_completed
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -26,12 +27,12 @@ from src.crawler.video_samples import VideoSamples
 from src.crawler.surgical_downloader import vod_directory
 from src.crawler.youtube_captions import native_transcript
 from src.intelligence.acoustics import AudioMap, VocalPeak, prepare_audio, remap
-from src.intelligence.community import combine_cuts, community_cuts, contextualize_hooks, needs_community_hook
+from src.intelligence.community import combine_cuts, community_cuts, contextualize_hooks, needs_community_copy, needs_community_hook
 from src.intelligence.curator import (
     CURRENT_EDITORIAL_VERSIONS, HOOK_DISPLAY_SECONDS, MODEL, CuratedClip, GeminiCurator, GeminiQuota,
-    active_editorial_version, current_rules, opening_terms, validate_hook, validate_opening_hook,
+    active_editorial_version, clean_event_title, current_rules, opening_terms, validate_hook, validate_opening_hook,
 )
-from src.intelligence.editorial import EDITORIAL_RECIPE_REVISION, PartialEditorial
+from src.intelligence.editorial import EDITORIAL_RECIPE_REVISION, EditorialMoment, PartialEditorial
 from src.intelligence.multimodal import curate_multimodal
 from src.intelligence.llm_router import LLMRouter
 from src.transcriber.speakers import Speakers, identify_speakers
@@ -41,10 +42,15 @@ from src.editor.facecam import FacecamDetector, sample_positions
 from src.editor.facecam_profile import lock_facecam, profile_identity, read_facecam
 from src.intelligence.transcriber import SpeechSegment, Transcript, Transcriber
 from src.utils.atomic_files import atomic_write_text, replace_file
+from src.utils.canonical_state import CanonicalState
 from src.utils.channel_identity import streamer_channel_groups, streamer_slug
+from src.utils.cost_policy import QuotaWaiting
 from src.utils.config import AppConfig, ChannelConfig, ChannelsConfig, EnvironmentConfig
 from src.utils.curation_window import CurationWindow, WindowElapsed
+from src.utils.job_engine import JobEngine, Lease
+from src.utils.media_state import candidate_key, index_cuts
 from src.utils.paths import ROOT, TEMP_DIR
+from src.utils.performance import measure
 from src.utils.processes import run_bounded
 from src.utils.progress import ProgressCallback, current_run_id, fraction, paced_progress
 from src.utils.state_manager import ProcessedVod, StateManager
@@ -54,14 +60,17 @@ STEP_LABELS = ("Baixando áudio", "Transcrevendo com Whisper", "Analisando bloco
 MULTIMODAL_STEPS = ("Áudio e chat", "Transcrição e locutores", "Busca em contexto", "Confirmação visual",
                     "Seleção final", "Cortes finais")
 TRANSCRIPTION_CHUNK_SECONDS = 900
+ASR_CHECKPOINT_VERSION = 1
 Model = TypeVar("Model", bound=BaseModel)
+CurationStatus = Literal["running", "done", "pending", "skipped", "sem_bons_momentos", "analise_incompleta", "WAITING_QUOTA"]
 
 
 class CurationProgress(BaseModel):
     completed: Annotated[int, Field(ge=0, le=4)] = 0
     step: Annotated[int | None, Field(ge=1, le=6)] = None
     eta_seconds: float | None = None
-    status: Literal["running", "done", "pending", "skipped", "sem_bons_momentos", "analise_incompleta"] = "running"
+    status: CurationStatus = "running"
+    retry_after: AwareDatetime | None = None
     message: str = ""
     run_id: str | None = None
     fraction: Annotated[float, Field(ge=0, le=1)] = 0.0
@@ -78,6 +87,10 @@ class TranscriptArtifact(Transcript):
     peaks: list[VocalPeak] = Field(default_factory=list)
 
 
+class TranscriptChunk(Transcript):
+    peaks: list[VocalPeak] = Field(default_factory=list)
+
+
 class CuratedVod(BaseModel):
     vod: Vod
     recipe: str
@@ -88,6 +101,12 @@ class CuratedVod(BaseModel):
     downloaded: dict[str, str] = Field(default_factory=dict)
     complete: bool = True
     editorial_version: str | None = None
+
+
+class CandidateDecision(BaseModel):
+    moment: EditorialMoment
+    stage: str
+    reason: str
 
 
 @dataclass
@@ -121,9 +140,24 @@ def _save(path: Path, value: BaseModel) -> None:
     atomic_write_text(path, value.model_dump_json(indent=2) + "\n")
 
 
+def _save_cuts(path: Path, value: CuratedVod, database: CanonicalState | None = None) -> None:
+    _save(path, value)
+    index_cuts(database or CanonicalState(), path, value)
+
+
+def _resume_editorial(previous: list[CuratedClip], confirmed: list[CuratedClip]) -> list[CuratedClip]:
+    # Um lote incompleto ainda não tem evidência para substituir um corte já entregue.
+    kept = [clip for clip in previous if clip.community_clip is None]
+    for clip in confirmed:
+        if not any(clip.start_time < old.end_time and old.start_time < clip.end_time for old in kept):
+            kept.append(clip)
+    return kept
+
+
 def _download_curated_cuts(plan: CollectionPlan, directory: Path, artifact: CuratedVod, tools: MediaTools, *,
                            eco: bool, version: str, window: CurationWindow | None,
-                           report: Callable[[float, str], None], clips: list[CuratedClip] | None = None) -> None:
+                           report: Callable[[float, str], None], clips: list[CuratedClip] | None = None,
+                           database: CanonicalState | None = None) -> None:
     clips = artifact.clips if clips is None else clips
     if not clips:
         return
@@ -162,7 +196,7 @@ def _download_curated_cuts(plan: CollectionPlan, directory: Path, artifact: Cura
                                type(error).__name__)
                 continue
             artifact.downloaded[clip.media_stem] = media.name
-            _save(directory / "curated_clips.json", artifact)
+            _save_cuts(directory / "curated_clips.json", artifact, database)
             progress(index, 1.0)
     if failure:
         raise failure
@@ -186,7 +220,60 @@ def _progress_path(item: QueueItem, directory: Path) -> Path:
     return directory / f"curation-{_snapshot(item)}.json"
 
 
+def curation_job_key(item: QueueItem) -> str:
+    media = item.item
+    return f"curation/{media.platform}/{media.archive_id or media.id}/{_snapshot(item)}"
+
+
+def recover_saved_requests(engine: JobEngine, *, temp: Path | None = None) -> int:
+    """Reanexa apenas pedidos legados cuja seleção corresponde ao trabalho interrompido."""
+    database = engine.database
+    with database.connect() as connection:
+        pending = dict(connection.execute(
+            """SELECT key, payload FROM job WHERE kind='curation'
+               AND status IN ('running', 'pending', 'analise_incompleta', 'WAITING_QUOTA')
+               AND NOT EXISTS (SELECT 1 FROM job_execution WHERE job_key=job.key)""",
+        ))
+    if not pending:
+        return 0
+    queues = database.path.parent / "filas"
+    cache = temp if temp is not None else TEMP_DIR
+    requests: dict[str, QueueItem] = {}
+    paths = [(path, queues) for path in queues.glob("*.json")]
+    paths.extend((path, cache) for path in cache.glob("*/*/plan.json"))
+    timestamps = []
+    for path, root in paths:
+        try:
+            if path.resolve().is_relative_to(root.resolve()):
+                timestamps.append((path.stat().st_mtime_ns, path))
+        except OSError:
+            continue
+    for _, path in sorted(timestamps, reverse=True):
+        try:
+            data = path.read_bytes()
+            items = ([CollectionPlan.model_validate_json(data).snapshot] if path.name == "plan.json"
+                     else CollectionQueue.model_validate_json(data).items)
+        except (OSError, ValidationError):
+            continue
+        for item in items:
+            key = curation_job_key(item)
+            if key in pending:
+                requests.setdefault(key, item)
+    with database.connect(write=True) as connection:
+        for key, item in requests.items():
+            progress = CurationProgress.model_validate_json(pending[key])
+            engine.enqueue_in(connection, key, "curation", progress.status, progress, item,
+                              quota_until=progress.retry_after if progress.status == "WAITING_QUOTA" else None)
+    return len(requests)
+
+
 def read_progress(item: QueueItem) -> CurationProgress | None:
+    database = CanonicalState()
+    if database.path.is_file():
+        with database.connect() as connection:
+            row = connection.execute("SELECT payload FROM job WHERE key = ?", (curation_job_key(item),)).fetchone()
+            if row is not None:
+                return CurationProgress.model_validate_json(row[0])
     return _load(_progress_path(item, _directory(item)), CurationProgress)
 
 
@@ -224,6 +311,12 @@ def local_cut(item: QueueItem, filename: str) -> Path | None:
     path = directory / filename
     if path.is_file() and path.resolve().is_relative_to(directory.resolve()):
         return path
+    if (artifact := read_curated(item)) is not None:
+        from src.editor.revision_sources import retained_input
+
+        for clip in artifact.clips:
+            if artifact.downloaded.get(clip.media_stem) == filename:
+                return retained_input(artifact, clip, filename)
     return None
 
 
@@ -232,7 +325,7 @@ def has_local_cut(item: QueueItem, filename: str) -> bool:
 
 
 def save_hook(item: QueueItem, stem: str, value: str) -> None:
-    phrase = validate_hook(value)
+    phrase = validate_hook(clean_event_title(value), min_words=2)
     directory = _directory(item)
     artifact = read_curated(item)
     if not artifact:
@@ -247,8 +340,10 @@ def save_hook(item: QueueItem, stem: str, value: str) -> None:
             if clip.media_stem == stem:
                 transcript = _load(directory / "transcript.json", TranscriptArtifact)
                 opening = opening_terms(transcript, clip.start_time, clip.end_time) if transcript else []
-                clip.hook_phrase = validate_opening_hook(phrase, opening).upper() if clip.vision else validate_opening_hook(phrase, opening)
-                _save(directory / "curated_clips.json", artifact)
+                hook = validate_opening_hook(phrase, opening, min_words=2)
+                clip.hook_phrase = hook.upper() if clip.vision else hook
+                clip.hook_is_manual = True
+                _save_cuts(directory / "curated_clips.json", artifact)
                 return
     raise ValueError("O corte indicado não está mais disponível.")
 
@@ -256,9 +351,14 @@ def save_hook(item: QueueItem, stem: str, value: str) -> None:
 def _transcribe(audio: Path, duration: float, directory: Path, tools: MediaTools,
                 transcriber: Transcriber, on_progress: ProgressCallback | None = None, *,
                 offset: float = 0, peaks: list[VocalPeak] | None = None, warm: WarmAudio | None = None,
-                window: CurationWindow | None = None) -> Transcript:
+                window: CurationWindow | None = None, checkpoint_root: Path | None = None) -> Transcript:
     language = "und"
     result: list[SpeechSegment] = []
+    identity = None
+    if checkpoint_root is not None:
+        stat = audio.stat()
+        identity = (ASR_CHECKPOINT_VERSION, audio.resolve(), stat.st_size, stat.st_mtime_ns,
+                    offset, transcriber.model_name, peaks is not None)
     with TemporaryDirectory(prefix=".whisper-", dir=directory) as scratch:
         chunk = Path(scratch) / "speech.wav"
         size = _chunks(window)
@@ -268,40 +368,62 @@ def _transcribe(audio: Path, duration: float, directory: Path, tools: MediaTools
                 break
             logger.info("{} | Whisper | {:.0f}–{:.0f}s de {:.0f}s", directory.name, start, start + length, duration)
             def report(value: float) -> None:
-                if window:
+                if window and value < 1.0:
                     window.budget(1, editorial=True)
                 if on_progress is not None:
                     on_progress(fraction(start + value * length, duration))
 
             report(0)
-            mapping = None
-            source = chunk
-            if start == 0 and warm and peaks is not None:
-                source, mapping = warm.path, warm.mapping
-                peaks.extend(warm.peaks)
-            else:
-                _extract_wav(audio, chunk, start, length, tools, window)
+            checkpoint = None
+            if identity is not None:
+                digest = sha256(repr((*identity, start, length)).encode()).hexdigest()
+                checkpoint = checkpoint_root / f"asr-{digest}.json"
+            if checkpoint is not None and (saved := _load(checkpoint, TranscriptChunk)) is not None:
+                logger.info("{} | Whisper | bloco {:.0f}–{:.0f}s recuperado", directory.name, start, start + length)
+                if language == "und" and saved.segments:
+                    language = saved.language
+                result.extend(saved.segments)
                 if peaks is not None:
-                    source = Path(scratch) / "compact.wav"
-                    mapping, measured = prepare_audio(chunk, source, tools, offset + start,
-                                                      window=window)
-                    peaks.extend(measured)
-            if mapping is not None and not mapping.duration:
+                    peaks.extend(saved.peaks)
                 report(1.0)
                 continue
-            transcript = transcriber.transcribe(str(source), mapping.duration if mapping is not None else length,
-                                                on_progress=report if on_progress or window else None)
-            if mapping is not None:
+            mapping = None
+            source = chunk
+            measured: list[VocalPeak] = []
+            if start == 0 and warm and peaks is not None:
+                source, mapping = warm.path, warm.mapping
+                measured = warm.peaks
+            else:
+                with measure("áudio → WAV", directory.name):
+                    _extract_wav(audio, chunk, start, length, tools, window)
+                if peaks is not None:
+                    source = Path(scratch) / "compact.wav"
+                    with measure("compactação e energia", directory.name):
+                        mapping, measured = prepare_audio(chunk, source, tools, offset + start, window=window)
+            if mapping is not None and not mapping.duration:
+                transcript = Transcript(language="und", segments=[])
+            else:
+                with measure("Whisper", directory.name):
+                    transcript = transcriber.transcribe(str(source), mapping.duration if mapping is not None else length,
+                                                        on_progress=report if on_progress or window else None)
+            if mapping is not None and mapping.duration:
                 transcript = remap(transcript, mapping)
             if language == "und" and transcript.segments:
                 language = transcript.language
             position = 0 if mapping is not None else offset + start
+            completed = []
             for segment in transcript.segments:
                 words = [word.model_copy(update={"start": word.start + position, "end": word.end + position})
                          for word in segment.words]
-                result.append(segment.model_copy(update={
+                completed.append(segment.model_copy(update={
                     "start": segment.start + position, "end": segment.end + position, "words": words,
                 }))
+            if checkpoint is not None:
+                _save(checkpoint, TranscriptChunk(language=transcript.language, segments=completed, peaks=measured))
+            result.extend(completed)
+            if peaks is not None:
+                peaks.extend(measured)
+            report(1.0)
     return Transcript(language=language, segments=result)
 
 
@@ -362,14 +484,14 @@ def _window_audio(plan: CollectionPlan, directory: Path, signature: str, tools: 
 def _window_transcript(audio_files: list[tuple[Path, float, float]], tools: MediaTools,
                        transcriber: Transcriber, on_progress: ProgressCallback, *,
                        peaks: list[VocalPeak] | None = None, warm: WarmAudio | None = None,
-                       window: CurationWindow | None = None) -> Transcript:
+                       window: CurationWindow | None = None, checkpoint_root: Path | None = None) -> Transcript:
     total = sum(duration for _, _, duration in audio_files)
     processed = 0.0
     combined = Transcript(language="und", segments=[])
     for index, (path, start, duration) in enumerate(audio_files):
         partial = _transcribe(path, duration, path.parent, tools, transcriber,
                               lambda value: on_progress(fraction(processed + value * duration, total)), offset=start,
-                              peaks=peaks, warm=warm if index == 0 else None, window=window)
+                              peaks=peaks, warm=warm if index == 0 else None, window=window, checkpoint_root=checkpoint_root)
         if combined.language == "und" and partial.segments:
             combined.language = partial.language
         combined.segments.extend(partial.segments)
@@ -429,17 +551,19 @@ def _prepare(plan: CollectionPlan, directory: Path, signature: str, tools: Media
 
 
 def curate_queue(queue: CollectionQueue, config: AppConfig, channels: ChannelsConfig, environment: EnvironmentConfig,
-                 *, window: CurationWindow | None = None) -> int:
+                 *, window: CurationWindow | None = None, recovery: bool = False) -> int:
     stop = Event()
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="cadim-audio") as worker:
+    with (ThreadPoolExecutor(max_workers=1, thread_name_prefix="cadim-audio") as worker,
+          ThreadPoolExecutor(max_workers=1, thread_name_prefix="cadim-chat") as chat_worker):
         try:
-            return _curate_queue(queue, config, channels, environment, window, worker, stop)
+            return _curate_queue(queue, config, channels, environment, window, worker, chat_worker, stop, recovery=recovery)
         finally:
             stop.set()
 
 
 def _curate_queue(queue: CollectionQueue, config: AppConfig, channels: ChannelsConfig, environment: EnvironmentConfig,
-                  window: CurationWindow | None, worker: ThreadPoolExecutor, stop: Event) -> int:
+                  window: CurationWindow | None, worker: ThreadPoolExecutor, chat_worker: ThreadPoolExecutor,
+                  stop: Event, *, recovery: bool) -> int:
     tools = MediaTools.resolve(config.runtime.ffmpeg_location)
     if not environment.multimodal and not (environment.gemini_api_key or environment.gemini_api_keys):
         raise ValueError("Configure a chave Gemini em Configurações para iniciar a curadoria textual.")
@@ -447,6 +571,7 @@ def _curate_queue(queue: CollectionQueue, config: AppConfig, channels: ChannelsC
     multimodal = environment.multimodal
     eco = config.runtime.notebook_eco_mode
     state = StateManager()
+    engine = JobEngine(state.database)
     transcriber = Transcriber(eco_mode=eco, prefer_cuda=True, runtime=config.runtime)
     curator = GeminiCurator(environment, window)
     router = LLMRouter(environment) if multimodal else None
@@ -463,6 +588,10 @@ def _curate_queue(queue: CollectionQueue, config: AppConfig, channels: ChannelsC
             continue
     failures = 0
     run_id = current_run_id()
+    with state.database.connect(write=True) as connection:
+        for snapshot in queue.items:
+            engine.enqueue_in(connection, curation_job_key(snapshot), "curation", "pending",
+                              CurationProgress(status="pending", message="Na fila de curadoria.", run_id=run_id), snapshot)
     prefetched = None
     stage_averages: list[float | None] = [None] * 6
 
@@ -476,8 +605,9 @@ def _curate_queue(queue: CollectionQueue, config: AppConfig, channels: ChannelsC
         with state.lock_vod(source) as acquired:
             if not acquired:
                 return None
-            return _prepare(plan, vod_directory(source), _snapshot(item), tools, config, windows,
-                            lambda _: None, prefetch=True, window=window, cancel=stop)
+            with measure("preparação antecipada", source.id):
+                return _prepare(plan, vod_directory(source), _snapshot(item), tools, config, windows,
+                                lambda _: None, prefetch=True, window=window, cancel=stop)
 
     for item_index, snapshot in enumerate(queue.items):
         previous_future, prefetched = prefetched, None
@@ -492,10 +622,14 @@ def _curate_queue(queue: CollectionQueue, config: AppConfig, channels: ChannelsC
         prepared = None
         stop_replay = Event()
         progress_path = _progress_path(snapshot, _directory(snapshot))
+        job_key = curation_job_key(snapshot)
+        vod_key: str | None = None
+        lease: Lease | None = None
+        heartbeat = ExitStack()
 
         def report(value: float = 0.0, detail: str = "", *,
-                   status: Literal["running", "done", "pending", "skipped", "sem_bons_momentos", "analise_incompleta"] = "running",
-                   message: str = "") -> None:
+                   status: CurationStatus = "running", message: str = "", retry_after: datetime | None = None,
+                   result: ProcessedVod | None = None, failure: str | None = None) -> None:
             nonlocal stage_value
             eta = None
             if step is not None and status == "running":
@@ -504,8 +638,26 @@ def _curate_queue(queue: CollectionQueue, config: AppConfig, channels: ChannelsC
                 elapsed = monotonic() - stage_start
                 estimate = elapsed / value if 0.05 <= value < 1 and elapsed >= 1 else estimates[step - 1]
                 eta = max(0, estimate * (1 - value)) + sum(estimates[step:])
-            _save(progress_path, CurationProgress(completed=completed, step=step, eta_seconds=eta,
-                                                   fraction=value, detail=detail, status=status, message=message, run_id=run_id))
+            progress = CurationProgress(completed=completed, step=step, eta_seconds=eta, retry_after=retry_after,
+                                        fraction=value, detail=detail, status=status, message=message, run_id=run_id)
+            if lease is None:
+                return
+            with state.database.connect(write=True) as connection:
+                if not engine.owns(connection, lease):
+                    return
+                if result is not None:
+                    state.complete_in(connection, result)
+                state.database.save_job(connection, job_key, "curation", status, progress, vod_key=vod_key,
+                                        run_id=run_id or lease.token, updated_at=progress.updated_at.isoformat())
+                if status != "running":
+                    outcome = ("succeeded" if status in {"done", "skipped", "sem_bons_momentos"}
+                               else "waiting_quota" if retry_after is not None else "retry_wait")
+                    engine.finish_in(connection, lease, outcome,
+                                     failure=(failure or status) if outcome != "succeeded" else None, retry_at=retry_after)
+            try:
+                _save(progress_path, progress)
+            except OSError as error:
+                logger.warning("Fila | {} | cópia de progresso indisponível ({})", job_key, type(error).__name__)
 
         def phase(number: int, value: float, detail: str) -> None:
             nonlocal step, stage_start, stage_value
@@ -519,6 +671,16 @@ def _curate_queue(queue: CollectionQueue, config: AppConfig, channels: ChannelsC
             report(value, detail)
 
         try:
+            with state.database.connect(write=True) as connection:
+                lease = engine.claim_in(connection, job_key, manual=not recovery,
+                                        request=snapshot if not recovery else None)
+            if lease is None:
+                if recovery and engine.status(job_key) == "succeeded":
+                    continue
+                failures += 1
+                logger.info("Fila | {} | aguardando a cota, a execução atual ou o próximo horário de tentativa.", job_key)
+                continue
+            heartbeat.enter_context(engine.heartbeat(lease))
             plan = plan_for(snapshot)
             vod = _source(plan, channels)
             windows = snapshot.windows()
@@ -536,6 +698,11 @@ def _curate_queue(queue: CollectionQueue, config: AppConfig, channels: ChannelsC
                     raise ValueError("Este VOD já está em uso.")
                 directory = vod_directory(vod)
                 progress_path = _progress_path(snapshot, directory)
+                with state.database.connect(write=True) as connection:
+                    vod_key = state.database.upsert_vod(connection, vod)
+                    initial = CurationProgress(step=step, run_id=run_id)
+                    state.database.save_job(connection, job_key, "curation", initial.status, initial, vod_key=vod_key,
+                                            run_id=run_id or lease.token, updated_at=initial.updated_at.isoformat())
                 if (not snapshot.force and snapshot.item.history_ids &
                     state.processed_inventory(editorial_version=version)):
                     previous = _load(progress_path, CurationProgress)
@@ -548,6 +715,8 @@ def _curate_queue(queue: CollectionQueue, config: AppConfig, channels: ChannelsC
                 artifact = _load(artifact_path, CuratedVod)
                 if artifact and (artifact.snapshot != signature or artifact.editorial_version != version):
                     artifact = None
+                if artifact:
+                    index_cuts(state.database, artifact_path, artifact)
                 signals = vod.signals
                 popular = [clip for clip in artifact.clips if clip.community_clip] if artifact else []
                 if vod.platform == "twitch" and not (environment.twitch_client_id and environment.twitch_client_secret):
@@ -560,7 +729,8 @@ def _curate_queue(queue: CollectionQueue, config: AppConfig, channels: ChannelsC
                         )
                     except WindowElapsed:
                         pass
-                    popular = community_cuts(signals, windows) or popular
+                    if any(signal.community_clip for signal in signals):
+                        popular = community_cuts(signals, windows)
                     logger.info("{} | {} | {} clipe(s) da comunidade vinculados ao VOD", vod.channel, vod.id, len(popular))
                     if popular:
                         artifact = artifact or CuratedVod(vod=vod, recipe="", snapshot=signature, clips=[],
@@ -569,17 +739,19 @@ def _curate_queue(queue: CollectionQueue, config: AppConfig, channels: ChannelsC
                         for index, clip in enumerate(popular):
                             if (saved := previous.get(clip.media_stem)) and saved.community_clip and saved.raw_window == clip.raw_window:
                                 hook = clip.hook_phrase if needs_community_hook(saved) else saved.hook_phrase
-                                popular[index] = clip.model_copy(update={"hook_phrase": hook,
-                                                                         "adjustment": saved.adjustment})
+                                popular[index] = clip.model_copy(update={"hook_phrase": hook, "adjustment": saved.adjustment,
+                                                                         "hook_is_manual": saved.hook_is_manual,
+                                                                         "title": saved.title, "caption": saved.caption,
+                                                                         "event_summary": saved.event_summary})
                         artifact.clips = combine_cuts(popular, [clip for clip in artifact.clips if not clip.community_clip])
                         artifact.downloaded = {clip.media_stem: artifact.downloaded[clip.media_stem] for clip in artifact.clips
                                                if clip.media_stem in artifact.downloaded
                                                and previous[clip.media_stem].raw_window == clip.raw_window}
-                        _save(artifact_path, artifact)
+                        _save_cuts(artifact_path, artifact, state.database)
                         try:
                             _download_curated_cuts(plan, directory, artifact, tools, eco=eco, version=version, window=window,
                                                    report=lambda value, detail: report(value, f"Comunidade · {detail}"),
-                                                   clips=popular)
+                                                   clips=popular, database=state.database)
                         except (OSError, ValueError, subprocess.SubprocessError) as error:
                             logger.warning("{} | download da comunidade pendente ({})", vod.id, type(error).__name__)
                 transcript_path = directory / "transcript.json"
@@ -587,9 +759,10 @@ def _curate_queue(queue: CollectionQueue, config: AppConfig, channels: ChannelsC
                 replay = None
                 chat_progress = 0.0
 
-                def update_chat(value: float) -> None:
+                def update_chat(value: float, stopped: Event = stop_replay) -> None:
                     nonlocal chat_progress
-                    chat_progress = value
+                    if not stopped.is_set():
+                        chat_progress = value
 
                 def audio_progress(value: float) -> None:
                     if multimodal:
@@ -601,11 +774,12 @@ def _curate_queue(queue: CollectionQueue, config: AppConfig, channels: ChannelsC
                     replay_timeout = min(900, max(90, duration / 30))
                     if window:
                         replay_timeout = window.budget(replay_timeout, editorial=True)
-                    replay = worker.submit(collect_replay, vod, directory, timeout=replay_timeout, progress=update_chat, cancel=stop_replay)
+                    replay = chat_worker.submit(collect_replay, vod, directory, timeout=replay_timeout, progress=update_chat, cancel=stop_replay)
                 if prepared is None:
-                    prepared = _prepare(plan, directory, signature, tools, config, windows,
-                                        paced_progress(audio_progress), window=window)
-                if item_index + 1 < len(queue.items):
+                    with measure("preparação do VOD", vod.id):
+                        prepared = _prepare(plan, directory, signature, tools, config, windows,
+                                            paced_progress(audio_progress), window=window)
+                if not eco and item_index + 1 < len(queue.items):
                     next_item = queue.items[item_index + 1]
                     if _directory(next_item) != _directory(snapshot):
                         prefetched = worker.submit(prefetch, next_item)
@@ -625,22 +799,35 @@ def _curate_queue(queue: CollectionQueue, config: AppConfig, channels: ChannelsC
                     actual = vod.duration_seconds if partial else prepared.audio[0][2]
                     speech = _window_transcript(prepared.audio, tools, transcriber,
                                                 paced_progress(lambda value: report(value * .75) if multimodal else report(value)),
-                                                peaks=peaks, warm=prepared.warm, window=window)
+                                                peaks=peaks, warm=prepared.warm, window=window,
+                                                checkpoint_root=directory / "asr_chunks")
                     transcript = TranscriptArtifact(snapshot=signature, duration_seconds=actual,
                                                     language=speech.language, segments=speech.segments, windows=coverage,
                                                     whisper_model=config.runtime.whisper_model, peaks=peaks)
                 if not prepared.reused_transcript:
                     _save(transcript_path, transcript)
+                for chunk_path in (directory / "asr_chunks").glob("asr-*.json"):
+                    try:
+                        chunk_path.unlink(missing_ok=True)
+                    except OSError:
+                        logger.debug("Whisper | {} | limpeza do checkpoint adiada.", vod.id)
+                with state.database.connect(write=True) as connection:
+                    if transcript_path.is_file():
+                        state.database.save_artifact(connection, job_key, "transcript", transcript_path, vod_key=vod_key)
+                    for audio_path in {entry[0] for entry in prepared.audio} | {directory / "audio.m4a"}:
+                        if audio_path.is_file():
+                            state.database.save_artifact(connection, job_key, "audio", audio_path, vod_key=vod_key)
                 completed = 2
-                if router and artifact and any(needs_community_hook(clip) for clip in popular):
+                if router and artifact and any(needs_community_copy(clip) for clip in popular):
                     report(detail="Personalizando os ganchos dos clipes da comunidade")
                     try:
                         contextualize_hooks(popular, transcript, directory, artifact.downloaded, router, tools,
+                                            streamer=channel.publication_name or vod.channel,
                                             budget=(lambda value: window.budget(value, editorial=True)) if window else None)
                     except OSError as error:
                         logger.warning("{} | cache do gancho da comunidade indisponível ({})", vod.id, type(error).__name__)
                     else:
-                        _save(artifact_path, artifact)
+                        _save_cuts(artifact_path, artifact, state.database)
                 speakers = Speakers()
                 if multimodal and transcript.segments:
                     phase(2, .75, "Separando locutores com VAD e referência local")
@@ -657,12 +844,13 @@ def _curate_queue(queue: CollectionQueue, config: AppConfig, channels: ChannelsC
                         return [(path, 0, min(length, plan.end_seconds))]
 
                     seconds = min(21600, max(120, duration * 1.5))
-                    speakers = identify_speakers(
-                        speaker_audio, tools.ffmpeg, speaker_cache, transcript=transcript,
-                        profile=voiceprint_path(channel, identity=voice_identities.get((channel.platform, str(channel.url)))),
-                        timeout=window.budget(seconds, editorial=True) if window else seconds,
-                        progress=lambda value: phase(2, .75 + value * .25, "Identificando locutores"),
-                    )
+                    with measure("locutores", vod.id):
+                        speakers = identify_speakers(
+                            speaker_audio, tools.ffmpeg, speaker_cache, transcript=transcript,
+                            profile=voiceprint_path(channel, identity=voice_identities.get((channel.platform, str(channel.url)))),
+                            timeout=window.budget(seconds, editorial=True) if window else seconds,
+                            progress=lambda value: phase(2, .75 + value * .25, "Identificando locutores"),
+                        )
                 if multimodal:
                     if not speakers.turns:
                         logger.info("{} | voz de referência indisponível; sinais vocais serão tratados como ausentes.", vod.id)
@@ -689,19 +877,33 @@ def _curate_queue(queue: CollectionQueue, config: AppConfig, channels: ChannelsC
                 recipe = sha256(repr(recipe_parts).encode()).hexdigest()
                 sampler = VideoSamples(plan, tools, window)
                 partial_reason = ""
+                quota = None
                 if (not artifact or artifact.editorial_version != version or artifact.recipe != recipe
                     or not artifact.complete):
                     logger.info("{} | {} | curadoria {}", vod.channel, vod.id, "multimodal" if multimodal else "textual")
                     if router is not None:
+                        def record(moment: EditorialMoment, status: str, stage: str, reason: str) -> None:
+                            with state.database.connect(write=True) as connection:
+                                key = candidate_key(vod_key, version, signature, moment.source_id)
+                                state.database.save_candidate(connection, key, vod_key, "editorial", status,
+                                                              CandidateDecision(moment=moment, stage=stage, reason=reason),
+                                                              job_key=job_key)
+
                         try:
                             clips = curate_multimodal(
                                 plan, transcript, transcript.windows or [(0, min(plan.end_seconds, transcript.duration_seconds))],
                                 chat, speakers, signals, router, tools, directory / "multimodal" / version / signature,
-                                window=window, progress=phase, theme=channel.topic_filter or "",
+                                window=window, progress=phase, theme=channel.topic_filter or "", record=record,
+                                streamer=channel.publication_name or vod.channel,
                             )
                         except PartialEditorial as error:
-                            clips, partial_reason = error.clips, str(error)
-                            logger.warning("{} | {} cortes editoriais confirmados antes da pausa | {}", vod.id, len(clips), partial_reason)
+                            partial_reason = str(error)
+                            prior_clips = artifact.clips if artifact and artifact.recipe == recipe else []
+                            clips = _resume_editorial(prior_clips, error.clips)
+                            if isinstance(error.__cause__, QuotaWaiting):
+                                quota = error.__cause__
+                            logger.warning("{} | {} corte(s) editorial(is) disponível(is) após pausa | {}",
+                                           vod.id, len(clips), partial_reason)
                     else:
                         clips = curator.curate(vod.model_copy(update={"duration_seconds": transcript.duration_seconds}),
                                                channel, rules, transcript, directory / "gemini_blocks" / version,
@@ -713,23 +915,25 @@ def _curate_queue(queue: CollectionQueue, config: AppConfig, channels: ChannelsC
                                                ))
                     clips = combine_cuts(popular, clips)
                     previous = {clip.media_stem: clip for clip in artifact.clips} if artifact else {}
-                    clips = [clip.model_copy(update={"hook_phrase": previous[clip.media_stem].hook_phrase})
-                             if not clip.community_clip and clip.media_stem in previous else clip for clip in clips]
+                    clips = [clip.model_copy(update={"hook_phrase": saved.hook_phrase, "hook_is_manual": True})
+                             if not clip.community_clip and (saved := previous.get(clip.media_stem)) and saved.hook_is_manual
+                             else clip for clip in clips]
                     downloaded = {clip.media_stem: artifact.downloaded[clip.media_stem] for clip in clips
                                   if clip.media_stem in previous and previous[clip.media_stem].raw_window == clip.raw_window
                                   and clip.media_stem in artifact.downloaded}
                     artifact = CuratedVod(vod=vod, recipe=recipe, snapshot=signature, clips=clips,
                                           complete=curator.complete and not partial_reason, downloaded=downloaded,
                                           editorial_version=version)
-                    _save(artifact_path, artifact)
+                    _save_cuts(artifact_path, artifact, state.database)
                 completed = 3
                 if multimodal:
                     phase(6, 0.0, "Baixando cortes validados")
-                    _download_curated_cuts(plan, directory, artifact, tools, eco=eco, version=version,
-                                           window=window, report=report)
+                    with measure("cortes localizados", vod.id):
+                        _download_curated_cuts(plan, directory, artifact, tools, eco=eco, version=version,
+                                               window=window, report=report, database=state.database)
                 elif outstanding := [clip for clip in popular if clip.media_stem not in artifact.downloaded]:
                     _download_curated_cuts(plan, directory, artifact, tools, eco=eco, version=version,
-                                           window=window, report=report, clips=outstanding)
+                                           window=window, report=report, clips=outstanding, database=state.database)
                 else:
                     report()
                 has_media = False
@@ -747,27 +951,29 @@ def _curate_queue(queue: CollectionQueue, config: AppConfig, channels: ChannelsC
                     )
                     artifact.downloaded[clip.media_stem] = media.name
                     has_media |= media.is_file()
-                    _save(artifact_path, artifact)
+                    _save_cuts(artifact_path, artifact, state.database)
                     cut_progress(1.0)
                 if has_media and not multimodal:
                     _learn_facecam(sampler, directory, vod, channel, eco=eco)
                 if not artifact.complete:
                     failures += 1
                     if partial_reason:
-                        report(status="analise_incompleta", message=partial_reason)
+                        report(status="WAITING_QUOTA" if quota else "analise_incompleta", message=partial_reason,
+                               retry_after=quota.retry_after if quota else None)
                         continue
                     report(status="pending", message="Cortes disponíveis baixados. Restam blocos para a próxima janela.")
                     break
                 empty_review = multimodal and not artifact.clips
-                state.mark_completed(ProcessedVod(
+                result = ProcessedVod(
                     vod=vod, clips_count=len(artifact.clips), method="curation", editorial_version=version,
                     outcome="sem_bons_momentos" if empty_review else ("downloaded" if artifact.clips else "no_peaks"),
-                ))
+                )
                 completed = 4
                 if empty_review:
-                    report(1.0, status="sem_bons_momentos", message="Análise concluída. Nenhum momento passou no crivo.")
+                    report(1.0, status="sem_bons_momentos", message="Análise concluída. Nenhum momento passou no crivo.",
+                           result=result)
                 else:
-                    report(1.0, status="done", message=f"{len(artifact.clips)} corte(s) pronto(s).")
+                    report(1.0, status="done", message=f"{len(artifact.clips)} corte(s) pronto(s).", result=result)
                 logger.info("{} | {} | curadoria concluída com {} corte(s)", vod.channel, vod.id, len(artifact.clips))
         except Exception as error:
             failures += 1
@@ -776,13 +982,17 @@ def _curate_queue(queue: CollectionQueue, config: AppConfig, channels: ChannelsC
             )
             logger.exception("{} | {} | curadoria pendente: {}", snapshot.item.platform, snapshot.item.id, message)
             try:
-                report(status="analise_incompleta" if multimodal else "pending", message=message)
+                if isinstance(error, QuotaWaiting):
+                    report(status="WAITING_QUOTA", message=message, retry_after=error.retry_after, failure=type(error).__name__)
+                else:
+                    report(status="analise_incompleta" if multimodal else "pending", message=message, failure=type(error).__name__)
             except OSError:
                 logger.exception("Não foi possível salvar o progresso de {}.", snapshot.item.id)
             if isinstance(error, (GeminiQuota, WindowElapsed)):
                 break
         finally:
             stop_replay.set()
+            heartbeat.close()
             if prepared and prepared.warm:
                 prepared.warm.scratch.cleanup()
     return int(bool(failures))

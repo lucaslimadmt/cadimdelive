@@ -22,6 +22,7 @@ from src.crawler.yt_options import CURATION_AUDIO_FORMAT, curation_video_format
 from src.utils.atomic_files import replace_file
 from src.utils.curation_window import CurationWindow
 from src.utils.paths import ROOT
+from src.utils.performance import measure
 from src.utils.processes import run_bounded
 from src.utils.progress import TRANSFER_TEMPLATE, ProgressCallback, media_events
 
@@ -139,7 +140,8 @@ def download_media(plan: CollectionPlan, directory: Path, name: str, tools: Medi
     events = (media_events(expected, lambda value: on_progress(min(value, 0.99)),
                            lambda line: logger.info("yt-dlp | {}", line))
               if on_progress is not None else None)
-    with TemporaryDirectory(prefix=".curation-", dir=directory) as temporary:
+    stage = "download de áudio" if audio else "download de trecho"
+    with measure(stage, plan.snapshot.item.id), TemporaryDirectory(prefix=".curation-", dir=directory) as temporary:
         staging = Path(temporary)
         offset_file = staging / "offset.txt"
         native = False
@@ -289,7 +291,8 @@ class PreviewDownloader:
         inputs = self._inputs
         if isinstance(inputs, str):
             raise ValueError(inputs)
-        with TemporaryDirectory(prefix=".curation-preview-", dir=directory) as scratch:
+        with (measure("prévia 360p", f"{self.plan.snapshot.item.id}/{start:.3f}-{end:.3f}"),
+              TemporaryDirectory(prefix=".curation-preview-", dir=directory) as scratch):
             staging = Path(scratch)
             output = staging / "preview.mp4"
             args = [str(self.tools.ffmpeg), "-nostdin", "-v", "error"]

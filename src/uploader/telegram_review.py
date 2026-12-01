@@ -1,9 +1,11 @@
 """Revisa as exportações do Cadim no chat Telegram autorizado."""
 
 import json
+import re
 import subprocess
 from concurrent.futures import Future, ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -13,7 +15,7 @@ from uuid import UUID
 import httpx
 from filelock import FileLock, Timeout
 from loguru import logger
-from pydantic import AwareDatetime, BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field, ValidationError
 
 from src.crawler.curation_media import MediaTools
 from src.editor.curated_processing import CuratedExport, RevisionRequest, relative_adjustment, revise_clip
@@ -24,9 +26,11 @@ from src.uploader.scheduler import (DESTINATIONS, ReadyClip, ScheduleStats, Uplo
                                     ready_clips, run_stage_four)
 from src.utils.atomic_files import atomic_write_text
 from src.utils.config import AppConfig, ChannelsConfig, EnvironmentConfig, load_configuration
+from src.utils.cost_policy import require
 from src.utils.execution_lock import PipelineBusy, pipeline_execution
 from src.utils.paths import STATE_DIR
 from src.utils.processes import run_bounded
+from src.utils.provider_conflicts import log_conflict
 
 VIDEO_LIMIT = 50_000_000
 PREVIEW_TARGET = 8_000_000
@@ -34,6 +38,7 @@ BATCH_SIZE = 3
 LOCK_NAME = "telegram_review.lock"
 STATE_NAME = "telegram_review.json"
 ReviewAction = Literal["approve", "reserve", "reject"]
+REVIEW_MARKER = re.compile(r"(?:^|\n)Cadim revisão ([0-9a-f]{32})(?:\n|$)")
 REVIEW_BUTTONS = {"inline_keyboard": [[{"text": "Aprovar", "callback_data": "approve"},
                                        {"text": "Reservar", "callback_data": "reserve"},
                                        {"text": "Rejeitar", "callback_data": "reject"}]]}
@@ -43,15 +48,45 @@ class TelegramError(RuntimeError):
     """Falha de transporte ou resposta do bot."""
 
 
+class TelegramConflict(TelegramError):
+    def __init__(self, operation: str, category: str) -> None:
+        self.category = category
+        explanations = {
+            "webhook_active": "O bot tem webhook ativo. Desative-o na integração que o cadastrou antes de ligar a leitura por polling.",
+            "other_polling": "Outro processo está lendo esse bot. Mantenha um único consumidor para esse token.",
+            "request_conflict": "O Telegram retornou um conflito sem uma causa reconhecida. Confira o log.",
+        }
+        log_conflict("telegram", operation, category)
+        super().__init__(explanations[category])
+
+
+class TelegramRetry(TelegramError):
+    def __init__(self, message: str, *, retry_after: float = 0) -> None:
+        self.retry_after = retry_after
+        super().__init__(message)
+
+
+class DeliveryUncertain(TelegramError):
+    """O envio pode ter chegado ao chat sem confirmação do Telegram."""
+
+
 class Delivery(BaseModel):
     clip_id: str
     render_id: UUID
+    chat_id: str | None = None
 
 
 class PendingDecision(BaseModel):
     render_id: UUID
     action: ReviewAction
     reason: str
+    requested_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class PendingRevision(BaseModel):
+    render_id: UUID
+    request: RevisionRequest
+    message_id: int
 
 
 class ReviewState(BaseModel):
@@ -61,8 +96,14 @@ class ReviewState(BaseModel):
     rejection_prompts: dict[int, int] = Field(default_factory=dict)
     reported_batch: str = ""
     previews_requested: int = Field(default=0, ge=0, le=BATCH_SIZE)
+    preview_batch: list[Delivery] = Field(default_factory=list, max_length=BATCH_SIZE)
+    sending_preview: Delivery | None = None
+    uncertain_previews: set[UUID] = Field(default_factory=set)
+    preview_retry_at: dict[UUID, AwareDatetime] = Field(default_factory=dict)
+    video_rate_limit_until: AwareDatetime | None = None
     publication_queue: list[str] = Field(default_factory=list)
     pending_decisions: dict[str, PendingDecision] = Field(default_factory=dict)
+    pending_revisions: dict[str, PendingRevision] = Field(default_factory=dict)
 
 
 def load_review_state(directory: Path = STATE_DIR) -> ReviewState:
@@ -72,8 +113,14 @@ def load_review_state(directory: Path = STATE_DIR) -> ReviewState:
         return ReviewState()
 
 
+class UserId(BaseModel):
+    id: int
+
+
 class MessageId(BaseModel):
     message_id: int
+    caption: str = ""
+    sender: UserId | None = Field(default=None, validation_alias="from")
 
 
 class Chat(BaseModel):
@@ -104,21 +151,54 @@ class Update(BaseModel):
 
 
 def _request(client: httpx.Client, url: str, method: str, **kwargs):
+    require("telegram", "standard")
+    if any((kwargs.get(field) or {}).get("allow_paid_broadcast") for field in ("data", "json", "params")):
+        raise TelegramError("R$0 | envio pago do Telegram bloqueado.")
     try:
         response = client.post(f"{url}/{method}", **kwargs)
-        data = response.json()
+        try:
+            data = response.json()
+        except ValueError:
+            data = {}
         if not response.is_success or not isinstance(data, dict) or data.get("ok") is not True:
             status = data.get("error_code", response.status_code) if isinstance(data, dict) else response.status_code
+            if status == 409:
+                description = data.get("description", "") if isinstance(data, dict) else ""
+                description = description.casefold() if isinstance(description, str) else ""
+                category = "request_conflict"
+                if method == "getUpdates":
+                    if "webhook" in description:
+                        category = "webhook_active"
+                    elif "other getupdates" in description or "one bot instance" in description:
+                        category = "other_polling"
+                raise TelegramConflict(method, category)
+            if status == 429:
+                parameters = data.get("parameters") if isinstance(data, dict) else {}
+                delay = parameters.get("retry_after", 0) if isinstance(parameters, dict) else 0
+                delay = delay if isinstance(delay, (int, float)) and isfinite(delay) and delay > 0 else 0
+                raise TelegramRetry(f"{method} retornou HTTP 429. O Telegram limitou temporariamente as chamadas.",
+                                    retry_after=delay)
+            if method == "getUpdates" and isinstance(status, int) and status >= 500:
+                raise TelegramRetry(f"{method} retornou HTTP {status}.")
+            if method == "sendVideo" and isinstance(status, int) and (200 <= status < 300 or status >= 500):
+                raise DeliveryUncertain(f"sendVideo sem confirmação (HTTP {status}).")
+            if status == 400 and method == "answerCallbackQuery" and isinstance(data, dict):
+                message = str(data.get("description", "")).casefold()
+                if "query is too old" in message or "query id is invalid" in message:
+                    logger.info("Telegram | confirmação visual expirada. Conferindo o comando salvo.")
+                    return None
             detail = {
                 400: "Confira o Chat ID e envie /start no chat privado do bot.",
                 401: "Token inválido.",
                 403: "O bot não tem acesso a este chat.",
-                409: "Outro processo está usando este bot ou existe um webhook ativo.",
-                429: "O Telegram limitou temporariamente as chamadas.",
             }.get(status, "")
             raise TelegramError(f"{method} retornou HTTP {status}. {detail}".strip())
         return data["result"]
     except (httpx.HTTPError, ValueError, KeyError) as error:
+        if method == "getUpdates":
+            raise TelegramRetry(f"{method} falhou ({type(error).__name__}).") from None
+        if method == "sendVideo":
+            raise DeliveryUncertain(f"sendVideo sem confirmação ({type(error).__name__}).") from None
         raise TelegramError(f"{method} falhou ({type(error).__name__}).") from None
 
 
@@ -134,11 +214,15 @@ class TelegramReview:
         self.url = f"https://api.telegram.org/bot{environment.telegram_bot_token.get_secret_value()}"
         self.directory = directory
         self.path = directory / STATE_NAME
+        self._bot_id: int | None = None
+        self._closed = False
         self.state = ReviewState()
-        self.store = UploadStore()
+        self.store = UploadStore(directory / "scheduled_clips.json")
         self._preview_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="telegram-preview")
         self._preview: tuple[Delivery, Future[int]] | None = None
-        self._preview_retry: dict[UUID, float] = {}
+        self._revision_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="telegram-revision")
+        self._revision: tuple[str, Future[str]] | None = None
+        self._revision_retry_at = 0.0
         self._publication_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="telegram-publication")
         self._publication: Future[ScheduleStats] | None = None
         self._publication_retry_at = 0.0
@@ -147,15 +231,17 @@ class TelegramReview:
             from src.uploader.telegram_generation import TelegramGeneration
 
             self.generation = TelegramGeneration(
-                directory, channels, ready=bool(environment.gemini_api_key or environment.gemini_api_keys)
-                and environment.multimodal,
+                directory, channels, ready=bool(environment.openrouter_api_keys or environment.ollama_local_enabled),
             )
 
     def _api(self, method: str, **kwargs):
         return _request(self.client, self.url, method, **kwargs)
 
-    def _reply(self, text: str) -> None:
-        self._api("sendMessage", json={"chat_id": self.chat_id, "text": text}, timeout=15)
+    def _reply(self, text: str, *, message_id: int | None = None) -> None:
+        payload = {"chat_id": self.chat_id, "text": text}
+        if message_id is not None:
+            payload["reply_parameters"] = {"message_id": message_id, "allow_sending_without_reply": True}
+        self._api("sendMessage", json=payload, timeout=8)
 
     def _save(self) -> None:
         atomic_write_text(self.path, self.state.model_dump_json())
@@ -177,6 +263,7 @@ class TelegramReview:
         caption = (f"{clip.publication_title}\n{origin}\n{meta.hook_phrase}\n\n"
                    "Use os botões ou responda com /aprovar motivo, /reservar, /rejeitar motivo, /gancho novo texto, "
                    "/legenda novo texto ou /corte +3 -2 (mudança em segundos no início e no fim).")
+        caption = f"{caption[:960]}\nCadim revisão {meta.render_id.hex}"
         with TemporaryDirectory(prefix="telegram-", dir=self.directory) as scratch:
             media = clip.media
             if media.stat().st_size >= PREVIEW_TARGET:
@@ -192,14 +279,18 @@ class TelegramReview:
             if media.stat().st_size >= VIDEO_LIMIT:
                 raise TelegramError("O vídeo excede o tamanho permitido pelo Telegram.")
             with media.open("rb") as stream:
-                result = self._api("sendVideo", data={"chat_id": self.chat_id, "caption": caption[:1024],
+                result = self._api("sendVideo", data={"chat_id": self.chat_id, "caption": caption,
                                                     "supports_streaming": "true", "reply_markup": json.dumps(REVIEW_BUTTONS)},
                                    files={"video": ("cadim.mp4", stream, "video/mp4")},
                                    timeout=httpx.Timeout(45, connect=10))
-        return MessageId.model_validate(result).message_id
+        try:
+            return MessageId.model_validate(result).message_id
+        except ValidationError:
+            raise DeliveryUncertain("sendVideo confirmou a chamada sem devolver o ID da mensagem.") from None
 
     def _pending_previews(self, catalog: dict[str, ReadyClip], *, include_older: bool) -> list[ReadyClip]:
-        sent = {delivery.render_id for delivery in self.state.deliveries.values()}
+        sent = {delivery.render_id for delivery in self.state.deliveries.values()
+                if delivery.chat_id in {None, self.chat_id}} | self.state.uncertain_previews
         records = self.store.records()
         def order(item: ReadyClip) -> tuple[bool, float]:
             source = item.metadata.community_clip
@@ -209,6 +300,18 @@ class TelegramReview:
                 if (include_older or clip.metadata.rendered_at >= self.state.started_at)
                 and clip.metadata.render_id not in sent and not self._has_decision(clip, records)]
 
+    def _remove_from_batch(self, delivery: Delivery) -> None:
+        if delivery in self.state.preview_batch:
+            self.state.preview_batch.remove(delivery)
+            self.state.previews_requested = min(self.state.previews_requested, len(self.state.preview_batch))
+
+    def _record_delivery(self, message_id: int, delivery: Delivery) -> None:
+        self.state.deliveries[message_id] = delivery
+        self.state.uncertain_previews.discard(delivery.render_id)
+        self.state.preview_retry_at.pop(delivery.render_id, None)
+        self._remove_from_batch(delivery)
+        self._save()
+
     def _finish_preview(self) -> None:
         if self._preview is None:
             return
@@ -216,59 +319,105 @@ class TelegramReview:
         if not future.done():
             return
         self._preview = None
+        self.state.sending_preview = None
         if future.cancelled():
+            self._save()
             return
         try:
             message_id = future.result()
+        except DeliveryUncertain as error:
+            if delivery not in self.state.deliveries.values():
+                self.state.uncertain_previews.add(delivery.render_id)
+                self._remove_from_batch(delivery)
+                logger.warning("Telegram | clipe {} | {} | confira o chat antes de usar /reenviar", delivery.clip_id, error)
+            self._save()
+            return
         except (TelegramError, OSError, subprocess.SubprocessError, ValueError) as error:
-            self._preview_retry[delivery.render_id] = monotonic() + 60
+            wait = max(60, error.retry_after) if isinstance(error, TelegramRetry) else 60
+            self.state.preview_retry_at[delivery.render_id] = datetime.now(UTC) + timedelta(seconds=min(wait, 86400))
+            if isinstance(error, TelegramRetry):
+                self.state.video_rate_limit_until = self.state.preview_retry_at[delivery.render_id]
+            self._save()
             detail = str(error) if isinstance(error, TelegramError) else type(error).__name__
             logger.warning("Telegram | clipe {} | envio da prévia adiado · {}", delivery.clip_id, detail)
             return
-        self.state.deliveries[message_id] = delivery
-        if self.state.previews_requested:
-            self.state.previews_requested -= 1
-        self._save()
+        self._record_delivery(message_id, delivery)
         logger.info("Telegram | clipe {} | prévia entregue", delivery.clip_id)
+
+    def _delivery(self, clip: ReadyClip) -> Delivery:
+        return Delivery(clip_id=clip.metadata.clip_id, render_id=clip.metadata.render_id, chat_id=self.chat_id)
 
     def _start_preview(self, catalog: dict[str, ReadyClip]) -> None:
         if self._preview is not None:
             return
         pending = self._pending_previews(catalog, include_older=bool(self.state.previews_requested))
-        if not pending and self.state.previews_requested:
+        by_render = {clip.metadata.render_id: clip for clip in pending}
+        previous = self.state.preview_batch.copy()
+        manual = self.state.previews_requested
+        for delivery in previous:
+            if delivery.render_id not in by_render or delivery.chat_id not in {None, self.chat_id}:
+                self._remove_from_batch(delivery)
+        now = datetime.now(UTC)
+        eligible = [self._delivery(clip) for clip in pending
+                    if self.state.preview_retry_at.get(clip.metadata.render_id, now) <= now]
+        if not self.state.preview_batch:
+            self.state.preview_batch = eligible[:self.state.previews_requested or BATCH_SIZE]
+        if not pending:
             self.state.previews_requested = 0
+        if self.state.preview_batch != previous or self.state.previews_requested != manual:
             self._save()
-        now = monotonic()
-        for clip in pending:
-            if self._preview_retry.get(clip.metadata.render_id, 0) > now:
+        if self.state.video_rate_limit_until and now < self.state.video_rate_limit_until:
+            return
+        for delivery in self.state.preview_batch:
+            if delivery not in eligible:
                 continue
-            delivery = Delivery(clip_id=clip.metadata.clip_id, render_id=clip.metadata.render_id)
+            self.state.sending_preview = delivery
+            self._save()
             logger.info("Telegram | clipe {} | preparando e enviando prévia", delivery.clip_id)
-            self._preview = (delivery, self._preview_pool.submit(self._send_clip, clip))
+            self._preview = (delivery, self._preview_pool.submit(self._send_clip, by_render[delivery.render_id]))
             break
 
     def _request_previews(self, catalog: dict[str, ReadyClip]) -> None:
         pending = self._pending_previews(catalog, include_older=True)
         if not pending:
-            self._reply("Nenhuma prévia nova na fila. Os clipes já enviados continuam nas mensagens anteriores.")
-        elif self.state.previews_requested:
-            self._reply(f"Ainda tenho {self.state.previews_requested} prévia(s) deste pedido na fila.")
+            doubtful = sum(clip.metadata.render_id in self.state.uncertain_previews for clip in catalog.values())
+            self._reply(f"{doubtful} prévia(s) sem confirmação. Confira o chat e use /reenviar se estiverem ausentes."
+                        if doubtful else "Nenhuma prévia nova na fila. Os clipes já enviados continuam nas mensagens anteriores.")
+        elif self.state.preview_batch or self.state.previews_requested:
+            remaining = len(self.state.preview_batch) or self.state.previews_requested
+            self._reply(f"Ainda tenho {remaining} prévia(s) deste pedido na fila.")
         else:
-            self.state.previews_requested = min(BATCH_SIZE, len(pending))
+            self.state.preview_batch = [self._delivery(clip) for clip in pending[:BATCH_SIZE]]
+            self.state.previews_requested = len(self.state.preview_batch)
             self._save()
             self._reply(f"Vou enviar {self.state.previews_requested} prévia(s). Você pode continuar usando o bot.")
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._revision_pool.shutdown(wait=True, cancel_futures=True)
         self._publication_pool.shutdown(wait=True, cancel_futures=True)
         self._preview_pool.shutdown(wait=True, cancel_futures=True)
         self._finish_preview()
         if self.generation:
             self.generation.close()
 
-    def _pending_clip(self, message_id: int, catalog: dict[str, ReadyClip], *,
-                      approving: bool = False) -> ReadyClip | None:
+    def _pending_clip(self, message_id: int, catalog: dict[str, ReadyClip], *, approving: bool = False,
+                      envelope: MessageId | None = None) -> ReadyClip | None:
         delivery = self.state.deliveries.get(message_id)
+        if delivery and delivery.chat_id not in {None, self.chat_id}:
+            delivery = None
+        if delivery is None and envelope and envelope.sender and envelope.sender.id == self._bot_id:
+            markers = REVIEW_MARKER.findall(envelope.caption)
+            if markers:
+                revision = UUID(hex=markers[-1])
+                matches = [clip for clip in catalog.values() if clip.metadata.render_id == revision]
+                if len(matches) == 1:
+                    delivery = self._delivery(matches[0])
+                    self._record_delivery(message_id, delivery)
         if delivery is None:
+            self._reply("Responda à mensagem da prévia desse clipe. Use /pendentes para buscar prévias.")
             return None
         clip = catalog.get(delivery.clip_id)
         if (clip is None or clip.metadata.render_id != delivery.render_id
@@ -279,6 +428,9 @@ class TelegramReview:
 
     def _decide(self, clip: ReadyClip, *, action: ReviewAction, reason: str) -> bool:
         clip_id = clip.metadata.clip_id
+        if clip_id in self.state.pending_revisions:
+            self._reply("Este clipe está em revisão. Aguarde a nova prévia para decidir.")
+            return False
         if action == "approve" and clip_id in self.state.publication_queue:
             self._reply("Esse clipe já está na fila de agendamento.")
             return False
@@ -299,7 +451,7 @@ class TelegramReview:
         approved = action != "reject"
         feedback = Feedback(clip_id=clip.metadata.clip_id, title=clip.metadata.title[:140],
                             phase=clip.metadata.phase, approved=approved, observation=decision.reason,
-                            features=clip.metadata.features)
+                            features=clip.metadata.features, at=decision.requested_at)
         platforms = list(self.config.publishing.platforms) if approved else list(DESTINATIONS)
         if not platforms:
             return "Selecione ao menos uma plataforma na configuração de publicação."
@@ -373,24 +525,62 @@ class TelegramReview:
     def _respond_callback(self, callback: Callback, catalog: dict[str, ReadyClip]) -> None:
         if not callback.message or str(callback.message.chat.id) != self.chat_id:
             return
-        self._api("answerCallbackQuery", json={"callback_query_id": callback.id}, timeout=15)
+        self._api("answerCallbackQuery", json={"callback_query_id": callback.id}, timeout=5)
         message_id = callback.message.message_id
-        if (clip := self._pending_clip(message_id, catalog, approving=callback.data == "approve")) is None:
+        if callback.data not in {"approve", "reserve", "reject"}:
+            return
+        if (clip := self._pending_clip(message_id, catalog, approving=callback.data == "approve",
+                                       envelope=callback.message)) is None:
             return
         if callback.data == "approve":
             self._decide(clip, action="approve", reason="")
         elif callback.data == "reserve":
             self._decide(clip, action="reserve", reason="")
         elif callback.data == "reject":
+            if clip.metadata.clip_id in self.state.pending_revisions:
+                self._reply("Este clipe está em revisão. Aguarde a nova prévia para decidir.")
+                return
             prompt = self._api("sendMessage", json={
                 "chat_id": self.chat_id,
                 "text": "Qual é o motivo da rejeição? Responda a esta mensagem ou envie /pular.",
                 "reply_parameters": {"message_id": message_id},
                 "reply_markup": {"force_reply": True},
-            })
+            }, timeout=8)
             self.state.rejection_prompts[MessageId.model_validate(prompt).message_id] = message_id
+            self._save()
 
-    def _generation_command(self, command: str, detail: str) -> bool:
+    def _revise(self, clip_id: str, work: PendingRevision) -> str:
+        with pipeline_execution("Revisão pelo Telegram", None, state_dir=self.directory):
+            current = self._catalog().get(clip_id)
+            if (current is None or current.metadata.render_id != work.render_id or self._has_decision(current)):
+                return "A prévia foi substituída, removida ou já revisada. Confira a versão atual do clipe."
+            pending = revise_clip(work.request, self.config, self.channels)
+        return ("Revisão aplicada. A nova versão será enviada."
+                if not pending else "Ajuste salvo. A renderização ficou pendente no painel.")
+
+    def _advance_revision(self) -> None:
+        if self._revision is None:
+            if self.state.pending_revisions and monotonic() >= self._revision_retry_at:
+                clip_id, work = next(iter(self.state.pending_revisions.items()))
+                self._revision = clip_id, self._revision_pool.submit(self._revise, clip_id, work)
+            return
+        clip_id, future = self._revision
+        if not future.done():
+            return
+        self._revision = None
+        try:
+            result = future.result()
+        except (PipelineBusy, Timeout):
+            self._revision_retry_at = monotonic() + 5
+            return
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            logger.warning("Telegram | clipe {} | revisão interrompida ({})", clip_id, type(error).__name__)
+            result = "Não foi possível aplicar o ajuste. Confira o texto e a margem do corte no painel."
+        work = self.state.pending_revisions.pop(clip_id)
+        self._save()
+        self._reply(result, message_id=work.message_id)
+
+    def _generation_command(self, command: str, detail: str, *, update_id: int | None = None) -> bool:
         if self.generation is None or command not in {"/canais", "/gerar", "/status", "/retomar"}:
             return False
         if command == "/canais" or (command == "/gerar" and not detail.strip()):
@@ -405,7 +595,7 @@ class TelegramReview:
             except ValueError:
                 self._reply("Use os números de /canais. Exemplo: /gerar 1 2.")
             else:
-                self._reply(self.generation.submit(selection))
+                self._reply(self.generation.submit(selection, request_id=update_id))
         elif command == "/retomar":
             self._reply(self.generation.resume())
         else:
@@ -413,7 +603,7 @@ class TelegramReview:
             self._reply(batch.summary() if batch else "Nenhum lote enviado. Digite /canais para começar.")
         return True
 
-    def _respond(self, message: Message, catalog: dict[str, ReadyClip]) -> None:
+    def _respond(self, message: Message, catalog: dict[str, ReadyClip], *, update_id: int | None = None) -> None:
         if str(message.chat.id) != self.chat_id:
             return
         command, _, detail = message.text.strip().partition(" ")
@@ -427,7 +617,21 @@ class TelegramReview:
             logger.info("Telegram | comando /pendentes recebido")
             self._request_previews(catalog)
             return
-        if self._generation_command(command, detail):
+        if command == "/reenviar":
+            missing = self.state.uncertain_previews
+            if not missing:
+                self._reply("Nenhum envio sem confirmação. Use /pendentes para ver a fila.")
+            else:
+                missing.clear()
+                self._save()
+                self._request_previews(catalog)
+            return
+        if self._generation_command(command, detail, update_id=update_id):
+            return
+        if command == "/status":
+            self._reply(f"Prévias neste lote: {len(self.state.preview_batch)}. "
+                        f"Ajustes na fila: {len(self.state.pending_revisions)}. "
+                        f"Agendamentos na fila: {len(self.state.publication_queue)}.")
             return
         if not message.reply_to_message:
             return
@@ -437,7 +641,8 @@ class TelegramReview:
                 if self._decide(clip, action="reject", reason="" if command == "/pular" else message.text):
                     self.state.rejection_prompts.pop(message_id)
             return
-        if (clip := self._pending_clip(message_id, catalog, approving=command == "/aprovar")) is None:
+        if (clip := self._pending_clip(message_id, catalog, approving=command == "/aprovar",
+                                      envelope=message.reply_to_message)) is None:
             return
         if command == "/reservar":
             self._decide(clip, action="reserve", reason=detail)
@@ -451,6 +656,10 @@ class TelegramReview:
         if command not in {"/gancho", "/legenda", "/corte"} or not detail.strip():
             self._reply("Use /aprovar motivo, /reservar, /rejeitar motivo, /gancho texto, /legenda texto ou /corte +3 -2.")
             return
+        clip_id = clip.metadata.clip_id
+        if clip_id in self.state.pending_revisions or clip_id in self.state.pending_decisions:
+            self._reply("Já tenho um ajuste ou decisão pendente para essa prévia. Aguarde antes de enviar outro.")
+            return
         source = clip.metadata.source
         start_shift, end_shift = map(float, detail.split()) if command == "/corte" else (0.0, 0.0)
         duration = source.end_seconds - source.start_seconds + end_shift - start_shift
@@ -461,10 +670,11 @@ class TelegramReview:
                                   stem=source.clip_stem, adjustment=adjustment,
                                   hook_phrase=detail.strip() if command == "/gancho" else None,
                                   caption=detail.strip() if command == "/legenda" else None)
-        with pipeline_execution("Revisão pelo Telegram", None, state_dir=self.directory):
-            pending = revise_clip(request, self.config, self.channels)
-        self._reply("Revisão aplicada. A nova versão será enviada."
-                    if not pending else "Ajuste salvo. A renderização ficou pendente no painel.")
+        self.state.pending_revisions[clip_id] = PendingRevision(
+            render_id=clip.metadata.render_id, request=request, message_id=message_id,
+        )
+        self._save()
+        self._reply("Ajuste recebido. Vou renderizar a nova versão em segundo plano.", message_id=message_id)
 
     def poll(self) -> None:
         if self.generation:
@@ -473,12 +683,13 @@ class TelegramReview:
                                                "allowed_updates": ["message", "callback_query"]}, timeout=15)
         self._finish_preview()
         catalog = self._catalog()
-        for raw in updates:
-            update = Update.model_validate(raw)
+        for update in sorted(map(Update.model_validate, updates), key=lambda item: item.update_id):
+            if update.update_id < self.state.offset:
+                continue
             if update.message or update.callback_query:
                 try:
                     if update.message:
-                        self._respond(update.message, catalog)
+                        self._respond(update.message, catalog, update_id=update.update_id)
                     elif update.callback_query:
                         self._respond_callback(update.callback_query, catalog)
                 except (PipelineBusy, Timeout):
@@ -499,10 +710,11 @@ class TelegramReview:
                 break
             self._reply(f"{clip.publication_title if clip else clip_id}\n{result}")
         self._start_preview(catalog)
+        self._advance_revision()
         self._advance_publication(catalog)
 
     def check_connection(self) -> None:
-        self._api("getMe", timeout=15)
+        self._bot_id = UserId.model_validate(self._api("getMe", timeout=15)).id
         chat = Chat.model_validate(self._api("getChat", json={"chat_id": self.chat_id}, timeout=15))
         if str(chat.id) != self.chat_id:
             raise TelegramError("O Telegram retornou outro chat. Confira o Chat ID em Configurações.")
@@ -511,16 +723,51 @@ class TelegramReview:
         self.directory.mkdir(parents=True, exist_ok=True)
         with FileLock(str(self.directory / LOCK_NAME), timeout=0):
             self.check_connection()
+            webhook = self._api("getWebhookInfo", timeout=15)
+            if isinstance(webhook, dict) and webhook.get("url"):
+                raise TelegramConflict("getWebhookInfo", "webhook_active")
             self.state = load_review_state(self.directory)
+            if (interrupted := self.state.sending_preview) is not None:
+                if interrupted not in self.state.deliveries.values():
+                    self.state.uncertain_previews.add(interrupted.render_id)
+                    self._remove_from_batch(interrupted)
+                    logger.warning("Telegram | clipe {} | envio interrompido. Confira o chat antes de /reenviar.",
+                                   interrupted.clip_id)
+                self.state.sending_preview = None
             self._save()
             logger.info("Telegram | bot e chat verificados. Aguardando novos cortes e respostas de revisão.")
-            while True:
-                try:
-                    self.poll()
-                except (TelegramError, OSError, subprocess.SubprocessError, ValueError) as error:
-                    detail = str(error) if isinstance(error, TelegramError) else type(error).__name__
-                    logger.warning("Telegram | revisão adiada · {}", detail)
-                    sleep(15)
+            try:
+                self._poll_forever()
+            finally:
+                self.close()
+
+    def _poll_forever(self) -> None:
+        failures = 0
+        conflicts = 0
+        while True:
+            try:
+                self.poll()
+            except TelegramConflict as error:
+                if error.category != "other_polling":
+                    raise
+                conflicts += 1
+                if conflicts >= 3:
+                    raise
+                sleep(5 * 2 ** (conflicts - 1))
+            except TelegramRetry as error:
+                conflicts = 0
+                failures += 1
+                wait = max(error.retry_after, min(60, 5 * 2 ** min(failures - 1, 4)))
+                logger.warning("Telegram | {} | nova tentativa em {:.0f}s", error, wait)
+                sleep(wait)
+            except (TelegramError, OSError, subprocess.SubprocessError, ValueError) as error:
+                conflicts = 0
+                detail = str(error) if isinstance(error, TelegramError) else type(error).__name__
+                logger.warning("Telegram | revisão adiada · {}", detail)
+                sleep(15)
+            else:
+                failures = 0
+                conflicts = 0
 
 
 def _schedule_approved_clip(clip_id: str) -> ScheduleStats:
@@ -546,6 +793,9 @@ def run_telegram_review(config: AppConfig, channels: ChannelsConfig, environment
                 reviewer.close()
     except KeyboardInterrupt:
         return 0
+    except TelegramConflict as error:
+        logger.error("Telegram | {}", error)
+        return 2
     except TelegramError as error:
         logger.error("Telegram | {} Confira o token e o Chat ID e envie /start na conversa do bot.", error)
         return 1
@@ -561,13 +811,16 @@ def identify_telegram_chat(environment: EnvironmentConfig) -> int:
         return 1
     url = f"https://api.telegram.org/bot{environment.telegram_bot_token.get_secret_value()}"
     try:
-        with httpx.Client(timeout=15) as client:
+        with FileLock(str(STATE_DIR / LOCK_NAME), timeout=0), httpx.Client(timeout=15) as client:
             updates = _request(client, url, "getUpdates", json={"timeout": 0, "allowed_updates": ["message"]})
             chats: set[int] = set()
             for raw in updates:
                 message = Update.model_validate(raw).message
                 if message and message.chat.type == "private" and message.text.strip().split()[:1] == ["/start"]:
                     chats.add(message.chat.id)
+    except Timeout:
+        logger.error("Telegram | pare o bot local antes de identificar o Chat ID.")
+        return 1
     except (TelegramError, ValueError) as error:
         logger.error("Telegram | {}", error)
         return 1
@@ -601,7 +854,9 @@ def notify_publication(environment: EnvironmentConfig, stats: ScheduleStats) -> 
             f"https://api.telegram.org/bot{token.get_secret_value()}/sendMessage",
             json={"chat_id": chat, "text": "\n".join(["Cadim de Live · Publicação", *lines])}, timeout=10,
         )
-        if not response.is_success or response.json().get("ok") is not True:
+        if response.status_code == 409:
+            log_conflict("telegram", "sendMessage", "publication_notification_conflict")
+        elif not response.is_success or response.json().get("ok") is not True:
             logger.warning("Telegram | o aviso de publicação não foi aceito (HTTP {}).", response.status_code)
     except (httpx.HTTPError, ValueError, AttributeError):
         logger.warning("Telegram | não foi possível enviar o aviso de publicação.")

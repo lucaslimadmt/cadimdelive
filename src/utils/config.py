@@ -64,12 +64,15 @@ class RuntimeConfig(ConfigModel):
     ffmpeg_location: NonEmptyText | None = None
     hardware_video: bool = True
     whisper_model: Literal["tiny", "base", "small"] = "base"
+    whisper_cpu_threads: PositiveInt | None = None
     whisper_cpp_path: NonEmptyText | None = None
     whisper_cpp_models: NonEmptyText | None = None
 
 
 class EditingConfig(ConfigModel):
     cleanup_processed_temp: bool = Field(default=True, strict=True)
+    speech_subtitles: bool = Field(default=False, strict=True)
+    review_retention_days: Annotated[int, Field(ge=1, le=365)] = 7
 
 
 class ScheduleConfig(ConfigModel):
@@ -204,7 +207,7 @@ class EnvironmentConfig(ConfigModel):
 
     @property
     def multimodal(self) -> bool:
-        return bool(self.gemini_api_keys or self.groq_api_keys or self.openrouter_api_keys)
+        return bool(self.gemini_api_keys or self.groq_api_keys or self.openrouter_api_keys or self.ollama_local_enabled)
 
     @field_validator("gemini_api_keys", "groq_api_keys", "openrouter_api_keys", mode="before")
     @classmethod
@@ -213,6 +216,7 @@ class EnvironmentConfig(ConfigModel):
             return tuple(dict.fromkeys(key.strip() for key in value.split(",") if key.strip()))
         return value
     ollama_model: NonEmptyText = "qwen2.5:3b"
+    ollama_local_enabled: bool = False
     telegram_bot_token: SecretStr | None = None
     telegram_chat_id: NonEmptyText | None = None
     twitch_client_id: NonEmptyText | None = None
@@ -248,6 +252,7 @@ def load_environment() -> EnvironmentConfig:
                 "groq_api_keys": os.getenv("GROQ_API_KEYS", values.get("GROQ_API_KEYS")) or "",
                 "openrouter_api_keys": os.getenv("OPENROUTER_API_KEYS", values.get("OPENROUTER_API_KEYS")) or "",
                 "ollama_model": os.getenv("OLLAMA_MODEL", values.get("OLLAMA_MODEL")) or "qwen2.5:3b",
+                "ollama_local_enabled": os.getenv("OLLAMA_LOCAL_ENABLED", values.get("OLLAMA_LOCAL_ENABLED")) or "false",
                 "telegram_bot_token": os.getenv("TELEGRAM_BOT_TOKEN", values.get("TELEGRAM_BOT_TOKEN")) or None,
                 "telegram_chat_id": os.getenv("TELEGRAM_CHAT_ID", values.get("TELEGRAM_CHAT_ID")) or None,
                 "twitch_client_id": os.getenv("TWITCH_CLIENT_ID", values.get("TWITCH_CLIENT_ID")) or None,

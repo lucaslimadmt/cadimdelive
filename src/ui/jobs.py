@@ -22,6 +22,7 @@ CURATE_ACTION = "Curar selecionados"
 RENDER_ACTION = "Editar em 9:16"
 PIPELINE_ACTION = "Pipeline completa"
 REVIEW_ACTION = "Reeditar clipe"
+RESUME_ACTION = "Retomar pendências"
 
 ACTIONS = {
     "Garimpar": "--garimpar",
@@ -30,6 +31,7 @@ ACTIONS = {
     "Editar trechos do garimpo": "--editar",
     "Agendar": "--agendar",
     PIPELINE_ACTION: "--pipeline",
+    RESUME_ACTION: "--retomar-pendencias",
     REVIEW_ACTION: "--revisar-clipe",
     "Abrir login no navegador": "--login-browser",
     "Verificar sessões": "--verificar-sessoes",
@@ -200,6 +202,7 @@ def show_jobs(section: str) -> None:
                 st.session_state.pop("job_was_running", None)
                 st.rerun(scope="app")
         job_button(PIPELINE_ACTION, primary=True)
+        job_button(RESUME_ACTION)
         with st.expander("Controles atuais de execução"):
             st.caption("Ações legadas de garimpo e edição.")
             left, right = st.columns(2)

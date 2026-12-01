@@ -11,7 +11,7 @@ from src.curation import CurationProgress, MULTIMODAL_STEPS, STEPS, STEP_LABELS,
 from src.intelligence.curator import clock_text
 from src.ui.design import badge, empty
 from src.ui.inventory import QUEUE, show_content_tags
-from src.ui.jobs import CURATE_ACTION, PIPELINE_ACTION, RENDER_ACTION, runner
+from src.ui.jobs import CURATE_ACTION, PIPELINE_ACTION, RENDER_ACTION, RESUME_ACTION, runner
 from src.ui.streamers import PLATFORMS
 from src.utils.atomic_files import atomic_write_text
 from src.utils.paths import STATE_DIR
@@ -21,8 +21,8 @@ from src.utils.progress import progress_label
 
 def visible_progress(progress: CurationProgress | None, action: str, run_id: str | None,
                      *, running: bool) -> CurationProgress | None:
-    if progress and run_id and action in {CURATE_ACTION, PIPELINE_ACTION, RENDER_ACTION} and progress.run_id != run_id:
-        if progress.status not in {"done", "sem_bons_momentos"} or (running and action in {CURATE_ACTION, PIPELINE_ACTION}):
+    if progress and run_id and action in {CURATE_ACTION, PIPELINE_ACTION, RENDER_ACTION, RESUME_ACTION} and progress.run_id != run_id:
+        if progress.status not in {"done", "sem_bons_momentos"} or (running and action in {CURATE_ACTION, PIPELINE_ACTION, RESUME_ACTION}):
             return None
     return progress
 
@@ -92,7 +92,7 @@ def show_queue() -> None:
             continue
         progress = visible_progress(progress, action, run_id, running=running)
         completed = progress.completed if progress else 0
-        active = bool(action in {CURATE_ACTION, PIPELINE_ACTION} and running and progress and progress.status == "running")
+        active = bool(action in {CURATE_ACTION, PIPELINE_ACTION, RESUME_ACTION} and running and progress and progress.status == "running")
         labels = MULTIMODAL_STEPS if progress and progress.step else STEPS
         stage = (len(labels) if progress.status in {"done", "sem_bons_momentos"} else progress.step - 1) if progress and progress.step else completed
         st.html('<div class="cadim-steps">' + "".join(
@@ -110,12 +110,12 @@ def show_queue() -> None:
             ))
         elif active and completed < len(STEP_LABELS):
             st.progress(progress.fraction, text=progress_label(STEP_LABELS[completed], progress.fraction, progress.detail))
-        elif running and action in {CURATE_ACTION, PIPELINE_ACTION} and not progress:
+        elif running and action in {CURATE_ACTION, PIPELINE_ACTION, RESUME_ACTION} and not progress:
             st.progress(0.0, text=progress_label("Aguardando na fila", 0.0))
         elif progress and progress.status in {"done", "sem_bons_momentos"}:
             st.progress(1.0, text=progress_label("Curadoria concluída", 1.0, progress.message))
         elif progress and progress.message:
-            if progress.status in {"pending", "analise_incompleta"}:
+            if progress.status in {"pending", "analise_incompleta", "WAITING_QUOTA"}:
                 if not running:
                     st.warning(progress.message)
                 else:
@@ -123,7 +123,7 @@ def show_queue() -> None:
             else:
                 st.caption(progress.message)
         elif progress and progress.status == "running" and not active:
-            st.caption("Execução interrompida. Use Curar selecionados para retomar.")
+            st.caption("Execução interrompida. Use Retomar pendências quando a fila liberar.")
         if not artifact:
             continue
         for clip in artifact.clips:
@@ -149,7 +149,7 @@ def show_queue() -> None:
                 with st.form(f"hook-{item.key}-{clip.media_stem}"):
                     hook = st.text_input("Gancho dos primeiros 4 segundos", value=clip.hook_phrase,
                                          max_chars=88 if clip.vision else 64, disabled=running,
-                                         help="Frase editorial de 5 a 10 palavras." if clip.vision else "Título editorial de 4 a 8 palavras.")
+                                         help="Gancho manual de 2 a 10 palavras.")
                     if st.form_submit_button("Salvar gancho", disabled=running):
                         try:
                             save_hook(snapshot, clip.media_stem, hook)

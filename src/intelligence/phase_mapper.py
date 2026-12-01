@@ -22,6 +22,7 @@ from src.intelligence.llm_router import LLMRouter, MAPPING_PROMPT_BYTES, RouterE
 from src.intelligence.scoring import History, SignalValue
 from src.transcriber.speakers import Speakers, VOICE_LABELS, VoiceContext, voice_context
 from src.utils.atomic_files import atomic_write_text
+from src.utils.performance import measure
 
 Result = TypeVar("Result", bound=BaseModel)
 MAPPING_WINDOW_SECONDS = 2 * 60 * 60
@@ -117,7 +118,8 @@ def cached_request(router: LLMRouter, task: Task, schema: type[Result], prompt: 
         result = read(destination)
     except (FileNotFoundError, ValidationError, RouterError):
         options = {"images": images} if images else {}
-        result = router.ask(task, prompt, schema, videos=paths, budget=budget, **options)
+        with measure(f"IA {task}", cache.name):
+            result = router.ask(task, prompt, schema, videos=paths, budget=budget, **options)
         if check:
             check(result)
         atomic_write_text(checkpoint or destination, result.model_dump_json())

@@ -16,6 +16,7 @@ from src.intelligence.transcriber import Transcript, Transcriber, TranscriptionE
 from src.utils.atomic_files import atomic_write_text
 from src.utils.channel_identity import streamer_slug
 from src.utils.config import AppConfig, ChannelsConfig, EnvironmentConfig
+from src.utils.media_state import index_export
 from src.utils.paths import OUTPUT_DIR, TEMP_DIR
 from src.utils.state_manager import StateManager
 
@@ -153,6 +154,8 @@ def run_stage_three(config: AppConfig, channels: ChannelsConfig, environment: En
                     checkpoint = sidecar.with_suffix(".edit.json")
                     output, output_json = _clip_paths(metadata)
                     if _completed(output, output_json, metadata):
+                        with state.database.connect(write=True) as connection:
+                            index_export(connection, output, FinalClip.model_validate_json(output_json.read_bytes()))
                         stats.existing += 1
                         _cleanup_if_enabled(config, sidecar, media, checkpoint, metadata, state)
                         continue
@@ -192,6 +195,8 @@ def run_stage_three(config: AppConfig, channels: ChannelsConfig, environment: En
                         )
                         rendered.replace(output)
                         _save_model(output_json, payload)
+                    with state.database.connect(write=True) as connection:
+                        index_export(connection, output, payload)
                     stats.exported += 1
                     logger.info("{} | {} | {:.2f}s | {}", metadata.vod.channel, output.name,
                                 info.media.duration, "facecam" if info.facecam else "fundo desfocado")

@@ -135,7 +135,7 @@ def test_double_queue_priority_and_daily_reserve_by_score():
             assert scheduler.run_stage_four(config).scheduled == 2
             assert sent == ["3", "2", "1"]
             assert store.records()[high.record("youtube", "review").key].queue == "estoque_reserva"
-    assert "https://kick.com/sample/videos/fixture" in description_for(high)
+    assert "https://kick.com/sample/videos/fixture" not in description_for(high)
     assert "Canal: https://kick.com/sample" in description_for(high)
 
 
@@ -143,8 +143,8 @@ def test_restore_rejection_removes_note_and_weight_penalty():
     clip = _ready(1, 50)
     with TemporaryDirectory(dir="temp") as root:
         base = Path(root)
-        calibration = CalibrationStore(base / "calibration")
         store = scheduler.UploadStore(base / "uploads.json")
+        calibration = CalibrationStore(base / "calibration", database=store.database)
         rejected = Feedback(clip_id="1", title=clip.metadata.title, approved=False,
                             observation="A ação ficou fora do enquadramento.",
                             features=Features(narrative_score=.9, community_signal=.1))
@@ -180,7 +180,7 @@ def test_approval_quick_adjustments_update_relative_seconds_in_the_panel():
             "from src.editor.curated_processing import CuratedExport\n"
             f"_clip_revision(CuratedExport.model_validate_json({metadata.model_dump_json()!r}), disabled=False)\n"
         )
-        with patch.object(painel, "TEMP_DIR", root):
+        with patch("src.editor.curated_processing.TEMP_DIR", root):
             app = AppTest.from_string(instructions).run()
             assert not app.exception
             assert [(widget.label, widget.value) for widget in app.number_input] == [

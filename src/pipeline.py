@@ -1,11 +1,13 @@
 """Entradas para garimpo e edição, com isolamento de falhas por VOD."""
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from hashlib import sha256
 
 import yaml
 from filelock import FileLock, Timeout
 from loguru import logger
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from yt_dlp.utils import DownloadError
 
 from src.crawler.collection import CollectionQueue, QueueItem, plan_for
@@ -28,7 +30,11 @@ from src.intelligence.chat_radar import (
 from src.utils.atomic_files import atomic_write_text
 from src.utils.channel_identity import streamer_slug
 from src.utils.config import AppConfig, ChannelConfig, ChannelsConfig, EnvironmentConfig, read_yaml
+from src.utils.canonical_state import CanonicalState
+from src.utils.job_engine import JobEngine
 from src.utils.paths import ROOT, STATE_DIR
+from src.utils.performance import measure
+from src.utils.progress import current_run_id
 from src.utils.state_manager import ProcessedVod, StateManager
 
 CANDIDATES = TypeAdapter(list[ClipCandidate])
@@ -258,10 +264,16 @@ def run_stage_two(
     return stats
 
 
+class PipelineProgress(BaseModel):
+    total: int
+    status: str
+
+
 def run_complete(
     config: AppConfig, channels: ChannelsConfig, environment: EnvironmentConfig, queue: CollectionQueue | None = None,
+    *, recovery: bool = False,
 ) -> int:
-    from src.curation import curate_queue, queued_manifests
+    from src.curation import curate_queue, curation_job_key, queued_manifests
     from src.editor.curated_processing import render_curated
     from src.intelligence.curator import EDITORIAL_VERSION
 
@@ -294,9 +306,77 @@ def run_complete(
             logger.info("Pipeline | nenhuma transmissão nova disponível para curadoria.")
             return int(discovery_pending)
         queue = CollectionQueue(items=items)
+    identity = tuple((curation_job_key(item), item.force) for item in queue.items)
+    key = "pipeline/" + sha256(repr(identity).encode()).hexdigest()
+    engine = JobEngine(CanonicalState())
+    initial = PipelineProgress(total=len(queue.items), status="pending")
+    run_id = current_run_id()
+    with engine.database.connect(write=True) as connection:
+        engine.enqueue_in(connection, key, "pipeline", initial.status, initial, queue)
+        lease = engine.claim_in(connection, key, manual=not recovery, request=queue if not recovery else None)
+        if lease is None:
+            logger.info("Fila | pipeline já ativa ou aguardando horário de retomada.")
+            return 1
+        engine.database.save_job(connection, key, "pipeline", "running", initial.model_copy(update={"status": "running"}),
+                                 updated_at=datetime.now(UTC).isoformat(), run_id=run_id or lease.token)
     logger.info("Pipeline multimodal | {} transmissão(ões) | destino: revisão manual", len(queue.items))
-    pending = curate_queue(queue, config, channels, environment)
-    manifests = queued_manifests(queue)
-    rendered_pending = render_curated(config, channels, manifests=manifests) if manifests else 0
+    pending = rendered_pending = 0
+    with engine.heartbeat(lease), measure("lote local até revisão", key):
+        try:
+            options = {"recovery": True} if recovery else {}
+            pending = curate_queue(queue, config, channels, environment, **options)
+            manifests = queued_manifests(queue)
+            rendered_pending = render_curated(config, channels, manifests=manifests, **options) if manifests else 0
+        except (OSError, RuntimeError, ValueError) as error:
+            logger.exception("Fila | pipeline interrompida ({})", type(error).__name__)
+            pending = 1
+        quota = engine.quota_deadline([curation_job_key(item) for item in queue.items]) if pending else None
+        incomplete = bool(pending or rendered_pending or discovery_pending)
+        status = "WAITING_QUOTA" if quota else "pending" if incomplete else "done"
+        with engine.database.connect(write=True) as connection:
+            outcome = "waiting_quota" if quota else "retry_wait" if incomplete else "succeeded"
+            if engine.finish_in(connection, lease, outcome, retry_at=quota,
+                                failure="stage_pending" if incomplete else None):
+                engine.database.save_job(connection, key, "pipeline", status, initial.model_copy(update={"status": status}),
+                                         updated_at=datetime.now(UTC).isoformat(), run_id=run_id or lease.token)
     logger.info("Pipeline | clipes disponíveis em Aprovação | pendências de curadoria={}, de edição={}", pending, rendered_pending)
     return int(bool(pending or rendered_pending or discovery_pending))
+
+
+def resume_pending(config: AppConfig, channels: ChannelsConfig, environment: EnvironmentConfig) -> int:
+    from src.curation import curate_queue, recover_saved_requests
+    from src.editor.curated_processing import RenderWork, read_export_round, render_curated, start_export_round
+
+    engine = JobEngine(CanonicalState())
+    if attached := recover_saved_requests(engine):
+        logger.info("Fila | {} trabalho(s) anterior(es) reencontrado(s) na seleção salva.", attached)
+    failures = 0
+    recovered = 0
+    for job in engine.due("pipeline"):
+        queue = CollectionQueue.model_validate_json(job.request)
+        failures += run_complete(config, channels, environment, queue, recovery=True)
+        recovered += 1
+    remaining = engine.due("curation")
+    if remaining:
+        queue = CollectionQueue(items=[QueueItem.model_validate_json(job.request) for job in remaining])
+        failures += curate_queue(queue, config, channels, environment, recovery=True)
+        recovered += len(remaining)
+    renders = engine.due("render")
+    if renders:
+        current_round = read_export_round()
+        if current_round is None or current_round.run_id != current_run_id() or not recovered:
+            start_export_round()
+    for job in renders:
+        work = RenderWork.model_validate_json(job.request)
+        try:
+            failures += render_curated(config, channels, manifests={work.manifest()}, only_stem=work.stem, recovery=True)
+        except ValueError:
+            with engine.database.connect(write=True) as connection:
+                if lease := engine.claim_in(connection, job.key):
+                    engine.finish_in(connection, lease, "failed", failure="source_missing")
+            logger.warning("Fila | {} | revisão sem o arquivo de origem; confira o bruto.", job.key)
+            failures += 1
+        recovered += 1
+    logger.info("Fila | {} tarefa(s) retomada(s) | {} pendência(s). Tarefas em espera mantêm o horário registrado.",
+                recovered, failures)
+    return int(bool(failures))

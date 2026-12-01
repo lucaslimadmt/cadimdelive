@@ -13,9 +13,9 @@ from src.crawler.chapters import category_windows, content_metadata
 from src.crawler.collection import plan_for
 from src.editor.encoders import encoder_args, select_encoder
 from src.intelligence.curator import GeminiClips, GeminiCurator
-from src.intelligence.transcriber import SpeechSegment, SpeechSpan, Transcript, Transcriber, _cpp_transcript
+from src.intelligence.transcriber import SpeechSegment, SpeechSpan, Transcript, Transcriber, _cpp_transcript, whisper_engine
 from src.intelligence.whisper_cpp import vulkan_transcribe
-from src.utils.config import ClipConfig, load_configuration
+from src.utils.config import ClipConfig, RuntimeConfig
 from src.utils.temp_cleanup import clean_rendered_vod, clean_temp, temp_size
 from test_curation import ENVIRONMENT, RESPONSE, TOOLS, item_fixture
 from test_panel_inventory import channel, vod
@@ -47,6 +47,28 @@ class CurationModesTest(TestCase):
                 final = curation._transcribe(folder / "audio.m4a", 910, folder, TOOLS, whisper, offset=120)
         self.assertEqual([(s.start, s.end) for s in final.segments], [(121, 123), (1021, 1023)])
         self.assertEqual([(w.start, w.end) for w in final.words], [(121.25, 122.5), (1021.25, 1022.5)])
+
+    def test_resumes_from_completed_whisper_chunk_after_interruption(self) -> None:
+        speech = Transcript(language="pt", segments=[SpeechSegment(
+            start=1, end=3, text="fala", words=[SpeechSpan(start=1.25, end=2.5, text="fala")],
+        )])
+        whisper = Mock(model_name="tiny")
+        whisper.transcribe.side_effect = [speech, RuntimeError("interrompida"), speech]
+        with TemporaryDirectory(dir="temp") as directory:
+            folder = Path(directory)
+            audio = folder / "audio.m4a"
+            audio.write_bytes(b"audio local")
+            checkpoints = folder / "asr_chunks"
+            with patch.object(curation, "_extract_wav") as extract:
+                with self.assertRaisesRegex(RuntimeError, "interrompida"):
+                    curation._transcribe(audio, 910, folder, TOOLS, whisper, offset=120, checkpoint_root=checkpoints)
+                self.assertEqual(len(list(checkpoints.glob("asr-*.json"))), 1)
+                final = curation._transcribe(audio, 910, folder, TOOLS, whisper, offset=120,
+                                             checkpoint_root=checkpoints)
+                self.assertEqual([call.args[2] for call in extract.call_args_list], [0, 900, 900])
+        self.assertEqual(final.language, "pt")
+        self.assertEqual([(s.start, s.end) for s in final.segments], [(121, 123), (1021, 1023)])
+        self.assertEqual([word.start for word in final.words], [121.25, 1021.25])
 
     def test_window_downloads_only_selected_ranges_and_weights_progress(self) -> None:
         plan = plan_for(item_fixture())
@@ -98,7 +120,7 @@ class CurationModesTest(TestCase):
         self.assertEqual(select_encoder(Path("amf-enabled"), enabled=False), "libx264")
 
     def test_cpu_transcriber_uses_configured_model_and_logical_threads(self) -> None:
-        runtime = load_configuration()[0].runtime.model_copy(update={"whisper_model": "tiny"})
+        runtime = RuntimeConfig(notebook_eco_mode=False, review_before_upload=True, whisper_model="tiny")
         with (patch("src.intelligence.transcriber.os.cpu_count", return_value=12),
               patch("src.intelligence.transcriber.vulkan_files", return_value=None),
               patch("faster_whisper.WhisperModel") as load):
@@ -106,6 +128,20 @@ class CurationModesTest(TestCase):
         self.assertEqual(load.call_args.args, ("tiny",))
         self.assertEqual(load.call_args.kwargs["cpu_threads"], 12)
         self.assertEqual(load.call_args.kwargs["compute_type"], "int8")
+
+    def test_cpu_limit_matches_panel_and_keeps_the_lower_notebook_limit(self) -> None:
+        runtime = RuntimeConfig(notebook_eco_mode=False, review_before_upload=True, whisper_cpu_threads=6)
+        with (patch("src.intelligence.transcriber.os.cpu_count", return_value=8),
+              patch("src.intelligence.transcriber.vulkan_files", return_value=None),
+              patch("ctranslate2.get_cuda_device_count", return_value=0),
+              patch("faster_whisper.WhisperModel") as load):
+            Transcriber(eco_mode=False, runtime=runtime)._load()
+            self.assertEqual(load.call_args.kwargs["cpu_threads"], 6)
+            self.assertIn("6 threads", whisper_engine(runtime))
+            notebook = runtime.model_copy(update={"notebook_eco_mode": True})
+            Transcriber(eco_mode=True, runtime=notebook)._load()
+            self.assertEqual(load.call_args.kwargs["cpu_threads"], 5)
+            self.assertIn("5 threads", whisper_engine(notebook))
 
     def test_whisper_cpp_uses_absolute_milliseconds_and_combines_tokenized_words(self) -> None:
         reply = {"result": {"language": "pt"}, "transcription": [{
@@ -118,6 +154,22 @@ class CurationModesTest(TestCase):
         self.assertEqual(result.language, "pt")
         self.assertEqual([(word.start, word.end, word.text) for word in result.words],
                          [(1.5, 1.95, "Coringa"), (2.0, 2.5, "joga")])
+
+    def test_vulkan_rejoins_utf8_bytes_split_across_tokens(self) -> None:
+        def run(command, *, on_line, **_kwargs):
+            output = Path(command[command.index("-of") + 1]).with_suffix(".json")
+            output.write_bytes(
+                b'{"transcription":[{"text":"caf\xc3\xa9","offsets":{"from":0,"to":900},"tokens":['
+                b'{"text":" caf\xc3","offsets":{"from":0,"to":500}},'
+                b'{"text":"\xa9","offsets":{"from":500,"to":900}}]}]}'
+            )
+            on_line("whisper_backend_init_gpu: using Vulkan0 backend")
+
+        with patch("src.intelligence.whisper_cpp.run_bounded", side_effect=run):
+            raw, _ = vulkan_transcribe(Path("whisper-cli.exe"), Path("ggml-tiny.bin"), "audio.wav", 1, 2)
+        result = _cpp_transcript(raw, 1)
+        self.assertEqual(result.segments[0].text, "café")
+        self.assertEqual([(word.start, word.end, word.text) for word in result.words], [(0, .9, "café")])
 
     def test_vulkan_executor_requires_gpu_confirmation_and_reports_progress(self) -> None:
         def run(command, *, on_line, **_kwargs):

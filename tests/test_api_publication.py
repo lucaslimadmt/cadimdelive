@@ -133,6 +133,52 @@ def test_publication_title_uses_clip_chapter_and_preserves_game_within_limit():
     assert clip.publication_title.endswith("no GTA 6")
 
 
+def test_tiktok_description_prioritizes_streamer_game_and_tags():
+    from src.uploader.publication import description_for
+
+    clip = _ready(1, 90)
+    clip.metadata.source.vod.category = "Grand Theft Auto VI (GTA)"
+    clip.metadata.title = "Na live: Entrou de moto na oficina"
+    vod_url = str(clip.metadata.source.vod.url)
+    clip.metadata.caption = f"Entrou de moto na oficina #aleatoria #CadimDeLive #mais\nVOD original: {vod_url}"
+    clip = scheduler.ReadyClip(clip.media, clip.metadata, publication_name="Allan Stag")
+    text = description_for(clip, platform="tiktok")
+    assert "Allan Stag · GTA 6" in text
+    assert "#AllanStag #GTA6 #CadimDeLive #Cortes #FYP" in text
+    assert text.count("#") == 5 and "Na live" not in clip.publication_title
+    assert vod_url not in text and "VOD original:" not in text
+    clip.metadata.phase = "IRL"
+    assert "#GTA6" not in description_for(clip, platform="tiktok")
+
+
+def test_youtube_rejects_truncation_instead_of_sending_first_minute():
+    from src.uploader import short_media
+
+    config = load_configuration()[0]
+    clip = _ready(1, 90)
+    clip.metadata.media.duration = 180
+    with patch.object(short_media.MediaTools, "resolve") as tools:
+        with pytest.raises(UploadError, match="desfecho"):
+            with short_media.youtube_media(clip, config):
+                pytest.fail("A versão incompleta não pode ser enviada")
+    tools.assert_not_called()
+
+
+@pytest.mark.parametrize(("remote", "local"), [("sent", "published"), ("error", "uncertain"), ("scheduled", "scheduled")])
+def test_verify_buffer_updates_an_existing_post_without_resending(tmp_path, remote, local):
+    store = scheduler.UploadStore(tmp_path / "uploads.json")
+    record = _ready(8, 90).record("tiktok", "scheduled", _future()).model_copy(update={
+        "provider": "buffer", "remote_id": "buffer-id",
+    })
+    store.save(record, expected=None)
+    with (patch.object(scheduler, "UPLOAD_LOCK", tmp_path / "scheduler.lock"),
+          patch.object(buffer_api.BufferPublisher, "remote_status", return_value=remote) as status):
+        store.refresh_buffer_attempt(record, _buffer_env())
+    status.assert_called_once_with("buffer-id")
+    updated = store.records()[record.key]
+    assert updated.status == local and updated.remote_id == record.remote_id
+
+
 def test_youtube_thumbnail_waits_for_processing_and_uses_same_video(tmp_path):
     service = Mock()
     service.videos.return_value.list.return_value.execute.side_effect = [
@@ -392,7 +438,7 @@ def test_buffer_hosted_url_and_schedule_use_one_approved_clip(tmp_path):
     begin = Mock()
     head = httpx.Response(200, headers={"content-type": "video/mp4"},
                           request=httpx.Request("HEAD", "https://videos.example.com"))
-    with (patch.object(buffer_api.boto3, "client") as s3,
+    with (patch.object(buffer_api, "require"), patch.object(buffer_api.boto3, "client") as s3,
           patch.object(buffer_api.httpx, "head", return_value=head) as verify,
           patch.object(buffer_api, "_graph", side_effect=[
               {"channel": {"id": "tiktok-id", "service": "tiktok"}},
@@ -422,7 +468,8 @@ def test_buffer_with_cloudinary_free_uses_signed_mp4_and_skips_r2(tmp_path):
                             cloudinary_api_secret="secret")
     slot = _future()
     begin = Mock()
-    ping = httpx.Response(200, json={"status": "ok"}, request=httpx.Request("GET", "https://api.cloudinary.com"))
+    usage = httpx.Response(200, json={"plan": "Free", "credits": {"usage": 1.06, "limit": 25}},
+                           request=httpx.Request("GET", "https://api.cloudinary.com"))
     verify = httpx.Response(200, headers={"content-type": "video/mp4"},
                             request=httpx.Request("HEAD", "https://res.cloudinary.com"))
 
@@ -439,16 +486,18 @@ def test_buffer_with_cloudinary_free_uses_signed_mp4_and_skips_r2(tmp_path):
         }, request=httpx.Request("POST", url))
 
     with (patch.object(buffer_api.boto3, "client") as s3,
-          patch.object(cloudinary_host.httpx, "get", return_value=ping),
+          patch.object(cloudinary_host.httpx, "get", return_value=usage) as quota,
           patch.object(cloudinary_host.httpx, "post", side_effect=cloudinary_upload),
           patch.object(buffer_api.httpx, "head", return_value=verify) as check,
           patch.object(buffer_api, "_graph", side_effect=[
-              {"channel": {"id": "account", "service": "tiktok"}},
+              {"channel": {"id": "account", "service": "tiktok", "organizationId": "org"}},
+              {"account": {"organizations": [{"id": "org", "limits": {"channels": 3, "scheduledPosts": 10}}]}},
               {"createPost": {"__typename": "PostActionSuccess",
                               "post": {"id": "buffer-id", "status": "scheduled", "dueAt": slot.isoformat()}}},
           ]) as graph):
         receipt = buffer_api.BufferPublisher(env, media_host="cloudinary").upload(clip, slot, begin)
     s3.assert_not_called()
+    assert all(call.args[0].endswith("/usage") for call in quota.call_args_list)
     begin.assert_called_once_with()
     assert receipt.cloudinary_asset.startswith("cadim-test/cadim/")
     assert graph.call_args.args[2]["input"]["assets"] == [{"video": {"url": check.call_args.args[0]}}]
@@ -549,11 +598,11 @@ def test_scheduler_adapts_youtube_mp4_to_configured_limit_and_schedules(tmp_path
     except ValueError as error:
         pytest.skip(str(error))
     source = tmp_path / "original.mp4"
-    run_bounded([str(tools.ffmpeg), "-v", "error", "-f", "lavfi", "-i", "color=s=90x160:r=15:d=66",
-                 "-f", "lavfi", "-i", "sine=d=66", "-c:v", "libx264", "-c:a", "aac", str(source)],
+    run_bounded([str(tools.ffmpeg), "-v", "error", "-f", "lavfi", "-i", "color=s=90x160:r=15:d=62",
+                 "-f", "lavfi", "-i", "sine=d=62", "-c:v", "libx264", "-c:a", "aac", str(source)],
                 cwd=tmp_path, timeout=25, capture=True)
     original = _ready(1, 93)
-    original.metadata.media.duration = 66
+    original.metadata.media.duration = 62
     clip = scheduler.ReadyClip(source, original.metadata)
     store = scheduler.UploadStore(tmp_path / "uploads.json")
     store.review_clip(clip, config.publishing.platforms, "approved")
@@ -581,8 +630,8 @@ def test_scheduler_adapts_youtube_mp4_to_configured_limit_and_schedules(tmp_path
     path, duration = uploaded["youtube"]
     assert path != source and not path.exists()
     assert limit - 0.3 < duration <= limit
-    assert uploaded["tiktok"] == (source, pytest.approx(66, abs=0.01))
-    assert clip.duration_seconds == 66 and source.is_file()
+    assert uploaded["tiktok"] == (source, pytest.approx(62, abs=0.01))
+    assert clip.duration_seconds == 62 and source.is_file()
     assert {record.status for record in store.records().values()} == {"scheduled"}
 
 

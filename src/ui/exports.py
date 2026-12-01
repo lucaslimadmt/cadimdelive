@@ -11,12 +11,13 @@ import streamlit as st
 from src.editor.curated_processing import CuratedExport, ExportRound, read_export_progress, read_export_round
 from src.intelligence.curator import clock_text
 from src.ui.design import empty
-from src.ui.jobs import CURATE_ACTION, LOG_FILE, PIPELINE_ACTION, RENDER_ACTION, REVIEW_ACTION, runner, save_selected_queue
+from src.ui.jobs import CURATE_ACTION, LOG_FILE, PIPELINE_ACTION, RENDER_ACTION, RESUME_ACTION, REVIEW_ACTION, runner, save_selected_queue
 from src.uploader.scheduler import ReadyClip, ready_clips
+from src.uploader.publication import description_for
 from src.utils.paths import LOGS_DIR, OUTPUT_DIR
 from src.utils.progress import fraction, progress_label
 
-GENERATION_ACTIONS = {CURATE_ACTION, PIPELINE_ACTION, RENDER_ACTION}
+GENERATION_ACTIONS = {CURATE_ACTION, PIPELINE_ACTION, RENDER_ACTION, RESUME_ACTION}
 _LEGACY_OUTPUT = re.compile(r"\|\s+([\w-]+/[\w-]+\.mp4)\s+·\s+\w+\s*$")
 
 
@@ -80,7 +81,7 @@ def show_clip_preview(clip: ReadyClip) -> None:
     if hook:
         st.caption(f"Gancho{' · 4 s' if isinstance(metadata, CuratedExport) else ''} · {hook}")
     st.caption("Descrição da postagem")
-    st.code(metadata.description, language=None, wrap_lines=True)
+    st.code(description_for(clip, platform="tiktok"), language=None, wrap_lines=True)
 
 
 @st.fragment(run_every=1)
@@ -88,19 +89,19 @@ def show_exports() -> None:
     job = runner()
     name, running, code, run_id = job.execution()
     if st.button(RENDER_ACTION, type="primary", disabled=running, width="stretch",
-                 help="Renderiza os cortes curados baixados para o computador."):
+                 help="Edita apenas os cortes baixados que ainda não têm uma edição concluída."):
         try:
             path = save_selected_queue()
-            job.start(RENDER_ACTION, *(("--fila-edicao", str(path)) if path else ()))
+            job.start(RENDER_ACTION, "--somente-clipes-novos", *(("--fila-edicao", str(path)) if path else ()))
         except (OSError, RuntimeError) as error:
             st.error(str(error))
             name, running, code, run_id = job.execution()
         else:
             st.rerun(scope="app")
-    if name in {RENDER_ACTION, PIPELINE_ACTION, REVIEW_ACTION}:
+    if name in {RENDER_ACTION, PIPELINE_ACTION, RESUME_ACTION, REVIEW_ACTION}:
         saved = read_export_progress()
         progress = saved if saved and saved.run_id == run_id else None
-        if running and (name != PIPELINE_ACTION or progress):
+        if running and (name not in {PIPELINE_ACTION, RESUME_ACTION} or progress):
             value, detail = 0.0, ""
             if progress and progress.total:
                 advanced = progress.index - 1 + progress.fraction if progress.status == "rendering" else progress.index
@@ -112,7 +113,10 @@ def show_exports() -> None:
                     detail += f" · ETA ~{clock_text(remaining)}" if remaining else " · Estimativa em atualização"
             st.progress(value, text=progress_label("Renderizando 9:16", value, detail))
         elif code == 0 and progress:
-            st.progress(1.0, text=progress_label("Renderização concluída", 1.0))
+            if name == RENDER_ACTION and not progress.total:
+                st.info("Nenhum corte novo aguarda edição.")
+            else:
+                st.progress(1.0, text=progress_label("Renderização concluída", 1.0))
     round_ = read_export_round()
     if round_ is None:
         try:

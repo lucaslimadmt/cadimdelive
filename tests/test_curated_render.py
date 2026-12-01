@@ -64,6 +64,9 @@ class CuratedRenderTest(TestCase):
         self.assertIn("x=38:y=730-th-135", graph)
         self.assertIn("scale=1080:730:force_original_aspect_ratio=increase", graph)
         self.assertIn("crop=1080:1190", graph)
+        with_captions = filter_graph(BOX, brand, fps=30, captions=True)
+        self.assertIn("subtitles=filename=captions.ass:fontsdir=.", with_captions)
+        self.assertIn("pad=1080:1920:0:0", with_captions)
 
     def test_offline_face_detection_never_fetches_a_missing_model(self) -> None:
         with TemporaryDirectory(dir="temp") as sandbox:
@@ -158,6 +161,8 @@ class CuratedRenderTest(TestCase):
             state = StateManager(root / "state" / "processed_vods.json")
             with (patch.object(curated_processing, "TEMP_DIR", root / "raw"),
                   patch.object(curated_processing, "OUTPUT_DIR", output),
+                  patch.object(curated_processing, "EDITORIAL_ARCHIVE", root / "archived"),
+                  patch("src.editor.revision_sources.REVISION_DIR", root / "revision_sources"),
                   patch.object(curated_processing, "PROGRESS_FILE", root / "progress.json"),
                   patch.object(curated_processing, "StateManager", return_value=state),
                   patch.object(scheduler, "UPLOAD_LOCK", root / "scheduler.lock"),
@@ -196,11 +201,34 @@ class CuratedRenderTest(TestCase):
                 red, green, blue = early.getpixel((540, 1330))
                 self.assertGreater(blue, max(red, green) + 20)
 
+                new_clip = clip.model_copy(update={"start_time": .5})
+                artifact.clips.append(new_clip)
+                artifact.downloaded[new_clip.media_stem] = f"{new_clip.media_stem}.mp4"
+                manifest.write_text(artifact.model_dump_json(), encoding="utf-8")
+                archived = root / "archived" / "batch" / "output" / entry.streamer_slug / ready.media.name
+                archived.parent.mkdir(parents=True)
+                ready.media.rename(archived)
+                ready.media.with_suffix(".json").rename(archived.with_suffix(".json"))
+                with patch.object(curated_processing, "_export", return_value=None) as export:
+                    self.assertEqual(curated_processing.render_curated(config, channels, only_pending=True), 0)
+                export.assert_called_once()
+                self.assertEqual(export.call_args.args[2].media_stem, new_clip.media_stem)
+                self.assertEqual(curated_processing.read_export_progress().total, 1)
+                archived.rename(ready.media)
+                archived.with_suffix(".json").rename(ready.media.with_suffix(".json"))
+                artifact.clips.pop()
+                artifact.downloaded.pop(new_clip.media_stem)
+                manifest.write_text(artifact.model_dump_json(), encoding="utf-8")
+
                 self.assertEqual(curated_processing.render_curated(config, channels), 0)
                 self.assertEqual(next(ready_clips(output)).metadata.render_id, metadata.render_id)
                 self.assertEqual(curated_processing.read_export_round().media_paths, [])
                 artifact.clips[0].hook_phrase = "O jogo virou agora"
                 manifest.write_text(artifact.model_dump_json(), encoding="utf-8")
+                with patch.object(MediaTools, "resolve", side_effect=AssertionError("Sem cortes novos")):
+                    self.assertEqual(curated_processing.render_curated(config, channels, only_pending=True), 0)
+                self.assertEqual(next(ready_clips(output)).metadata.render_id, metadata.render_id)
+                self.assertEqual(curated_processing.read_export_progress().total, 0)
                 self.assertEqual(curated_processing.render_curated(config, channels), 0)
                 updated, = list(ready_clips(output))
                 self.assertEqual(curated_processing.read_export_round().media_paths, [updated.metadata.media_path])
@@ -209,16 +237,26 @@ class CuratedRenderTest(TestCase):
                 self.assertNotEqual(self._tags(tools, updated.media)["comment"], tags["comment"])
                 config.editing.cleanup_processed_temp = True
                 self.assertEqual(curated_processing.render_curated(config, channels), 0)
-                self.assertTrue(raw.exists())
+                self.assertFalse(raw.exists())
                 self.assertTrue(manifest.exists())
+                retained = curated_processing.revision_media(updated.metadata.source)
+                self.assertIsNotNone(retained)
+                self.assertTrue(retained.is_file())
                 self.assertEqual(curated_processing.render_curated(config, channels), 0)
                 self.assertEqual(next(ready_clips(output)).metadata.render_id, updated.metadata.render_id)
+                curated_processing.save_clip_text(updated.metadata, "Na live: Coringa entra para o casamento", "Chegou a hora do Coringa.")
+                renamed = next(ready_clips(output))
+                self.assertEqual(renamed.metadata.title, "Coringa entra para o casamento")
+                self.assertEqual(renamed.metadata.render_id, updated.metadata.render_id)
                 revision = curated_processing.RevisionRequest(
                     streamer_slug=entry.streamer_slug, vod_id=entry.id, stem=clip.media_stem,
                     adjustment={"start_time": .5, "end_time": 4.5, "layout": {"layout_mode": "full_cam_irl"}},
-                    title="O Coringa encontrou um atalho", hook_phrase="Ninguém esperava que ele achasse esse atalho",
+                    title="O Coringa encontrou um atalho", hook_phrase="Coringa achou atalho",
+                    speech_subtitles=True,
                 )
                 round_before_review = curated_processing.read_export_round()
+                manifest.unlink()
+                (directory / "transcript.json").unlink()
                 self.assertEqual(curated_processing.revise_clip(revision, config, channels), 0)
                 self.assertEqual(curated_processing.read_export_round(), round_before_review)
                 revised, = list(ready_clips(output))
@@ -229,7 +267,13 @@ class CuratedRenderTest(TestCase):
                 self.assertEqual((revised.metadata.source.start_seconds, revised.metadata.source.end_seconds), (.5, 4.5))
                 self.assertAlmostEqual(revised.metadata.duration_seconds, 4, places=2)
                 self.assertTrue(revised.metadata.requires_manual_approval)
-                self.assertTrue(raw.exists())
+                self.assertFalse(raw.exists())
+                self.assertEqual(revised.metadata.subtitle_origin, "whisper")
+                self.assertGreater(revised.metadata.media.caption_events, 0)
+                self.assertIsNotNone(curated_processing.revision_media(revised.metadata.source))
+                caption, silence = (self._frame(tools, revised.media, t) for t in (1.3, 2.8))
+                self.assertGreater(sum(p > 195 for p in caption.crop((90, 1450, 990, 1600)).convert("L").getdata())
+                                   - sum(p > 195 for p in silence.crop((90, 1450, 990, 1600)).convert("L").getdata()), 300)
                 config.runtime.review_before_upload = False
                 with (patch.object(scheduler, "ready_clips", return_value=iter([revised])),
                       patch("src.uploader.browser_uploader.BrowserUploader") as browser):

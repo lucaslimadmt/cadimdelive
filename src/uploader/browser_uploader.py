@@ -366,7 +366,7 @@ def _tiktok(page: Page, clip: ReadyClip, slot: datetime, begin: Callable[[], Non
                    page.locator('div[contenteditable=true][role=combobox], .public-DraftEditor-content[contenteditable=true]'),
                    page.get_by_role("textbox", name=re.compile(r"Caption|Description|Legenda|Descri", re.I)),
                    label="legenda do TikTok", timeout=UPLOAD_TIMEOUT)
-    _fill_verified(editor, f"{clip.publication_title}\n\n{description_for(clip)}", "a legenda")
+    _fill_verified(editor, f"{clip.publication_title}\n\n{description_for(clip, platform='tiktok')}", "a legenda")
     native = page.locator('input[type=radio][name=postSchedule][value=schedule]')
     toggle = _pick(native, page.locator('label:has(input[type=radio][value=schedule])'),
                    page.get_by_role("radio", name=SCHEDULE), label="opção Agendar do TikTok")

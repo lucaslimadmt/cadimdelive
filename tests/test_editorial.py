@@ -1,6 +1,7 @@
 """Regressões da seleção editorial baseada em evidência."""
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -10,14 +11,20 @@ from src import curation
 from src.crawler.collection import plan_for, _source
 from src.crawler.curation_media import IncompleteMedia
 from src.crawler.chat_replay import ReplayIndex
+from src.crawler.engagement import Signal
 from src.editor.curated_processing import _input
 from src.intelligence.curator import EDITORIAL_VERSION
 from src.intelligence.editorial import EditorialBlock, EditorialMoment, PartialEditorial, VisualReview, select_clips
+from src.intelligence.editorial_finish import refine_copy
 from src.intelligence.llm_router import RouterError
-from src.intelligence.scoring import History
+from src.intelligence import multimodal
+from src.intelligence.editorial_preferences import EditorialPreferences
+from src.intelligence.scoring import Feedback, History
 from src.intelligence.transcriber import SpeechSegment, SpeechSpan, Transcript
-from src.transcriber.speakers import Speakers
+from src.intelligence.triage import exploration_frames, frame_plan, voice_focus
+from src.transcriber.speakers import Speakers, Turn
 from src.utils.config import ChannelsConfig
+from src.utils.cost_policy import QuotaWaiting
 from test_curation import TOOLS, item_fixture
 from test_panel_inventory import channel
 
@@ -41,10 +48,10 @@ def speech(*times: float) -> Transcript:
     ])
 
 
-def select(tmp_path: Path, router: Mock, transcript: Transcript, *, sampler=None, downloader=None):
+def select(tmp_path: Path, router: Mock, transcript: Transcript, *, sampler=None, downloader=None, record=None):
     return select_clips(router, transcript, [(0, 600)], ReplayIndex(), Speakers(), [],
                         sampler or Mock(**{"capture.return_value": []}), downloader or Mock(),
-                        History(), tmp_path, theme="", budget=None, progress=lambda *_: None)
+                        History(), tmp_path, theme="", budget=None, progress=lambda *_: None, record=record)
 
 
 def test_delivers_exactly_ten_good_moments_without_filling_quota(tmp_path: Path):
@@ -54,11 +61,16 @@ def test_delivers_exactly_ten_good_moments_without_filling_quota(tmp_path: Path)
     overlap = moment(1, score=75)
     router = Mock(**{"ask.return_value": EditorialBlock(moments=[*weak, fake_quote, overlap, *good])})
     downloader = Mock()
-    clips = select(tmp_path, router, speech(*(entry.peak for entry in good), fake_quote.peak), downloader=downloader)
+    decisions = {}
+    clips = select(tmp_path, router, speech(*(entry.peak for entry in good), fake_quote.peak), downloader=downloader,
+                   record=lambda entry, status, stage, reason: decisions.update({entry.source_id: (status, stage, reason)}))
 
     assert [clip.start_time for clip in clips] == [entry.start for entry in good]
-    assert clips[0].raw_window == (0, 27)
+    assert clips[0].raw_window == (0, 37.5)
     assert clips[-1].reaction_end == good[-1].reaction_end
+    assert clips[0].editorial_candidate_id == good[0].id
+    assert decisions[weak[0].id][:2] == ("discarded", "discovery")
+    assert decisions[overlap.id][:2] == ("discarded", "ranking")
     downloader.download.assert_not_called()
     assert router.ask.call_args.args[0] == "editorial"
     timeline = json.loads(router.ask.call_args.args[1].split("reprodução contínua. ", 1)[1])
@@ -170,6 +182,58 @@ def test_discovery_preserves_earlier_clips_when_the_next_block_hits_quota(tmp_pa
     assert [clip.start_time for clip in result.value.clips] == [0]
 
 
+def test_partial_analysis_reports_both_errors_and_preserves_quota_wait(tmp_path: Path, monkeypatch):
+    from src.intelligence import editorial
+
+    wait = QuotaWaiting("openrouter", datetime(2026, 11, 28, tzinfo=UTC))
+    monkeypatch.setattr(editorial, "_discover", Mock(return_value=([], RouterError("Timeout na descoberta"))))
+    monkeypatch.setattr(editorial, "_confirm", Mock(return_value=({}, wait)))
+    with pytest.raises(PartialEditorial) as partial:
+        select(tmp_path, Mock(), speech())
+    assert "Timeout na descoberta" in str(partial.value)
+    assert "WAITING_QUOTA" in str(partial.value)
+    assert partial.value.__cause__ is wait
+
+
+def test_discovery_resumes_a_visual_block_without_downloading_its_frames(tmp_path: Path):
+    def frames(positions, directory, **_options):
+        images = [directory / f"frame-{index:02d}.jpg" for index, _ in enumerate(positions)]
+        for image in images:
+            image.write_bytes(b"quadro sintetico")
+        return images
+
+    router = Mock(**{"ask.return_value": EditorialBlock(moments=[moment(0)])})
+    capture = Mock(side_effect=frames)
+    sampler = Mock(capture=capture)
+    transcript = speech(12)
+    first = select(tmp_path, router, transcript, sampler=sampler)
+    assert len(first) == 1
+    assert len(router.ask.call_args.kwargs["images"]) == 3
+    for image in tmp_path.glob("frames/*/*.jpg"):
+        image.unlink()
+
+    router.reset_mock()
+    capture.reset_mock()
+    second = select(tmp_path, router, transcript, sampler=sampler)
+    assert first == second
+    router.ask.assert_not_called()
+    capture.assert_not_called()
+
+
+def test_discovery_rechecks_frames_if_the_original_block_had_only_partial_images(tmp_path: Path):
+    pictures = tuple(tmp_path / f"frame-{index:02d}.jpg" for index in range(3))
+    for picture in pictures:
+        picture.write_bytes(b"quadro sintetico")
+    router = Mock(**{"ask.return_value": EditorialBlock(moments=[])})
+    capture = Mock(side_effect=[pictures[:1], pictures])
+    sampler = Mock(capture=capture)
+
+    select(tmp_path, router, speech(12), sampler=sampler)
+    select(tmp_path, router, speech(12), sampler=sampler)
+    assert [call.kwargs["images"] for call in router.ask.call_args_list] == [pictures[:1], pictures]
+    assert capture.call_count == 2
+
+
 def test_visual_review_keeps_good_preview_when_a_sibling_is_unavailable(tmp_path: Path):
     missing = moment(15, evidence="visual", kind="action", phase="Gameplay")
     present = moment(60, evidence="visual", kind="action", phase="Gameplay")
@@ -192,6 +256,68 @@ def test_visual_review_keeps_good_preview_when_a_sibling_is_unavailable(tmp_path
     assert router.ask.call_count == 2
 
 
+def test_triage_uses_transcript_density_and_keeps_visual_coverage_without_evidence():
+    core = (0.0, 720.0)
+    rows = [[0, 58, "uma fala longa com começo meio e fim " * 14]]
+    assert frame_plan(core, rows, [(400, 30, 0)], [], []) == ([], [])
+    assert frame_plan(core, [], [], [], []) == (exploration_frames(core), [])
+    positions, focus = frame_plan(core, [[i, i + 1, "uma fala"] for i in range(8)], [(400, 30, 9)], [], [])
+    assert [item.source for item in focus] == ["chat"]
+    assert 389 in positions and 403 in positions
+    sparse, _ = frame_plan(core, rows, [(400, 30, 9)], [], [])
+    assert sparse == [108, 360, 397, 612]
+
+
+def test_triage_picks_public_peak_and_uses_only_identified_streamer_voice():
+    turns = [Turn(start=i * 10, end=i * 10 + 3, speaker="STREAMER", level=-30) for i in range(5)]
+    turns += [Turn(start=100, end=103, speaker="JOGO_MIDIA", level=-2),
+              Turn(start=220, end=223, speaker="STREAMER", level=-13)]
+    public = Signal(kind="most_replayed", start=420, end=460, anchor=440, strength=.9)
+    positions, focus = frame_plan((0, 720), [], [], [public], voice_focus(Speakers(turns=turns)))
+    assert positions == [221.5, 432.0, 446.0]
+    assert [item.source for item in focus] == ["most_replayed", "streamer_voice"]
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_duplicate_visual_preview_depends_on_a_confirmed_equivalent(tmp_path: Path, confirmed: bool):
+    video = tmp_path / "visual.mp4"
+    video.write_bytes(b"video sintetico")
+    best = moment(20, evidence="visual", kind="action", phase="Gameplay", score=90)
+    alternative = moment(21, evidence="visual", kind="action", phase="Gameplay", score=81)
+    good = {"confirmed": True, "observed_at": 12, "resolution_at": 20, "publish_score": 91,
+            "reason": "A virada aparece na prévia.", "event_summary": "O personagem salta da ponte em uma fuga."}
+    rejected = {"confirmed": False, "reason": "Prévia sem evidência suficiente da virada."}
+    router = Mock()
+    router.ask.side_effect = [
+        EditorialBlock(moments=[alternative, best]),
+        VisualReview.model_validate({"results": [{"id": best.id, **(good if confirmed else rejected)}]}),
+        VisualReview.model_validate({"results": [{"id": alternative.id, **good}]}),
+    ]
+    downloader = Mock(**{"download.return_value": video})
+    chosen = select(tmp_path, router, speech(32), downloader=downloader)
+    assert [clip.editorial_candidate_id for clip in chosen] == [best.id if confirmed else alternative.id]
+    assert downloader.download.call_count == (1 if confirmed else 2)
+
+
+def test_discovery_reserves_time_for_visual_confirmation(tmp_path: Path, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(multimodal, "monotonic", lambda: now[0])
+    monkeypatch.setattr(multimodal, "CalibrationStore", Mock(**{"return_value.load.return_value": (None, History())}))
+
+    def pipeline(*_args, budget, progress, **_options):
+        assert budget(2000) == 1020
+        now[0] += 1030
+        with pytest.raises(RouterError, match="reservar tempo"):
+            budget(180)
+        progress(4, 0, "Confirmando")
+        assert budget(180) == 170
+        return []
+
+    monkeypatch.setattr(multimodal, "select_clips", pipeline)
+    assert multimodal.curate_multimodal(plan_for(item_fixture()), speech(), [(0, 180)], ReplayIndex(), Speakers(), [],
+                                      Mock(), TOOLS, tmp_path, window=None, progress=lambda *_: None) == []
+
+
 def test_empty_download_retries_same_interval_in_lower_resolution(tmp_path: Path, monkeypatch):
     proposal = moment(10)
     router = Mock(**{"ask.return_value": EditorialBlock(moments=[proposal])})
@@ -209,11 +335,71 @@ def test_empty_download_retries_same_interval_in_lower_resolution(tmp_path: Path
     assert download.call_args.kwargs["height_limit"] == 360
     assert artifact.downloaded == {clips[0].media_stem: media.name}
 
-def test_cut_boundaries_follow_words_without_extending_to_fill_time(tmp_path: Path):
+def test_cut_boundaries_follow_the_full_phrase_without_extending_to_fill_time(tmp_path: Path):
     item = moment(10.1, end=32.08)
     router = Mock(**{"ask.return_value": EditorialBlock(moments=[item])})
     clips = select(tmp_path, router, speech(10, item.peak, 32))
-    assert [(round(clip.start_time, 3), round(clip.end_time, 3)) for clip in clips] == [(10, 32.35)]
+    assert [(round(clip.start_time, 3), round(clip.end_time, 3)) for clip in clips] == [(10, 33.75)]
+
+
+def test_writes_copy_using_the_closed_window_and_reuses_cached_text(tmp_path: Path):
+    transcript = speech(12, 40)
+    router = Mock(**{"ask.return_value": EditorialBlock(moments=[moment(0)])})
+    clips = select(tmp_path, router, transcript)
+    assert len(clips) == 1
+    assert clips[0].end_time < 40
+
+    def write(task, prompt, schema, **_options):
+        assert task == "jury"
+        data, = json.loads(prompt.split("\n", 1)[1])
+        assert data["janela"] == [clips[0].start_time, clips[0].end_time]
+        assert data["acontecimento_verificado"] == clips[0].event_summary
+        assert [row[0] for row in data["transcrição"]] == [12]
+        return schema.model_validate({"results": [{
+            "id": data["id"], "hook_text": "Todo mundo procurou a chave longe",
+            "title": "Ele procurou a chave no lugar errado",
+            "caption": "A chave estava perto dele o tempo todo",
+        }]})
+
+    router.ask.reset_mock(side_effect=True)
+    router.ask.side_effect = write
+    args = (clips, transcript, EditorialPreferences(History()), router, tmp_path)
+    options = {"budget": lambda _: 10, "progress": lambda *_: None}
+    finished = refine_copy(*args, **options)
+    assert finished[0].hook_phrase == "TODO MUNDO PROCUROU A CHAVE LONGE"
+    assert finished[0].caption.endswith("#CadimDeLive")
+    assert finished[0].raw_window == clips[0].raw_window
+    assert refine_copy(*args, **options) == finished
+    router.ask.assert_called_once()
+
+
+def test_writing_rejects_the_first_line_and_keeps_local_text(tmp_path: Path):
+    transcript = speech(12)
+    source = Mock(**{"ask.return_value": EditorialBlock(moments=[moment(0)])})
+    clips = select(tmp_path, source, transcript)
+    router = Mock()
+
+    def write(_task, _prompt, schema, **_options):
+        return schema.model_validate({"results": [{
+            "id": clips[0].media_stem, "hook_text": "A chave estava no sofá",
+            "title": "Descobriu a chave no sofá", "caption": "Ele achou a chave no sofá",
+        }]})
+
+    router.ask.side_effect = write
+    assert refine_copy(clips, transcript, EditorialPreferences(History()), router, tmp_path, budget=lambda _: 10,
+                       progress=lambda *_: None) == clips
+
+
+def test_learns_content_preference_without_turning_a_dry_cut_into_a_bad_story():
+    title = "A chave perdida estava embaixo do sofá"
+    history = History(choices=[
+        Feedback(clip_id="accepted", title=title, phase="Just Chatting", approved=True),
+        Feedback(clip_id="dry", title=title, phase="Just Chatting", approved=False, tags=["corte seco"]),
+    ])
+    preferences = EditorialPreferences(history)
+    assert [item.clip_id for _, item in preferences.neighbors(title, "Just Chatting")] == ["accepted"]
+    assert 0 < preferences.adjustment(title, "Just Chatting") < 3
+    assert preferences.adjustment("Um pneu furou enquanto o piloto fugia", "Gameplay") == 0
 
 
 def test_successful_download_is_saved_when_another_clip_fails(tmp_path: Path, monkeypatch):

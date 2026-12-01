@@ -282,9 +282,15 @@ def _analyse(job: VoiceJob, ffmpeg: Path, progress: Callable[[float], None]) -> 
         for position in range(0, int(np.ceil(duration)), CHUNK_SECONDS):
             length = min(CHUNK_SECONDS, duration - position)
             origin, limit = offset + position, offset + position + length
+            spans = segments[bisect_right(ends, origin):bisect_left(starts, limit)]
+            seek_reference = reference_state == "none" and suggestion is None and origin < 600
+            analysed += length
+            if not spans and not seek_reference:
+                progress(min(1.0, analysed / total))
+                continue
             audio = _decode(media, ffmpeg, position, length)
             speech = _vad(audio)
-            if reference_state == "none" and suggestion is None and origin < 600:
+            if seek_reference:
                 proposal = _suggestion(speech)
                 if proposal:
                     left, right = proposal
@@ -303,7 +309,6 @@ def _analyse(job: VoiceJob, ffmpeg: Path, progress: Callable[[float], None]) -> 
                     if proposal:
                         suggestion = VoiceSuggestion(media=media, start=position + left / RATE, duration=(right - left) / RATE)
                         print("CADIM_VOICE_WARNING Referência vocal sugerida automaticamente, ainda sem confirmação.", flush=True)
-            spans = segments[bisect_right(ends, origin):bisect_left(starts, limit)]
             pending: list[tuple[float, float, Embedding]] = []
             for start, end in spans:
                 lower, upper = max(start, origin), min(end, limit, origin + len(audio) / RATE)
@@ -343,7 +348,6 @@ def _analyse(job: VoiceJob, ffmpeg: Path, progress: Callable[[float], None]) -> 
                     turns.append(Turn(start=lower, end=upper, level=level, pitch=pitch, similarity=similarity, mixed=mixed,
                                       speaker=classify_voice(similarity, "incerto", confirmed=reference_state == "confirmed",
                                                              mixed=mixed)))
-            analysed += length
             progress(min(1.0, analysed / total))
     if reference_state == "none" and suggestion is None:
         print("CADIM_VOICE_WARNING Ainda não há referência confirmada nem trecho inicial limpo para sugerir.", flush=True)

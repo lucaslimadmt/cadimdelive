@@ -48,9 +48,10 @@ class TranscriptionError(RuntimeError):
     """Falha na leitura do áudio ou na inferência do Whisper."""
 
 
-def whisper_threads(total: int | None, notebook: bool) -> int:
+def whisper_threads(total: int | None, notebook: bool, *, limit: int | None = None) -> int:
     cores = max(1, total or 1)
-    return max(1, round(cores * 0.65)) if notebook else cores
+    available = max(1, round(cores * 0.65)) if notebook else cores
+    return min(available, limit) if limit is not None else available
 
 
 def _supported_options(transcribe: Any, **options: Any) -> dict[str, Any]:
@@ -84,7 +85,9 @@ class Transcriber:
         self._decode_locally = False
         self.model_name = runtime.whisper_model if runtime else ("small" if eco_mode else "base")
         self._runtime_configured = runtime is not None
-        self.threads = whisper_threads(os.cpu_count(), bool(runtime and runtime.notebook_eco_mode))
+        total, notebook = os.cpu_count(), bool(runtime and runtime.notebook_eco_mode)
+        self._auto_threads = whisper_threads(total, notebook)
+        self.threads = whisper_threads(total, notebook, limit=runtime.whisper_cpu_threads if runtime else None)
         self._vulkan = vulkan_files(runtime) if runtime else None
         self._batch: Any = None
 
@@ -99,10 +102,11 @@ class Transcriber:
         size = "medium" if device == "cuda" and not self._runtime_configured else self.model_name
         compute = "float16" if device == "cuda" else "int8"
         self._device = device
-        logger.info("Whisper | {} | {} | {} | {} threads", size, device, compute, self.threads)
+        threads = self.threads if device == "cpu" else self._auto_threads
+        logger.info("Whisper | {} | {} | {} | {} threads", size, device, compute, threads)
         self._model = WhisperModel(
             size, device=device, compute_type=compute,
-            cpu_threads=self.threads,
+            cpu_threads=threads,
             download_root=str(ROOT / "data" / "models" / "whisper"),
         )
         self._batch = None
@@ -155,7 +159,7 @@ class Transcriber:
                    on_progress: ProgressCallback | None = None) -> Transcript:
         if self._vulkan:
             try:
-                raw, device = vulkan_transcribe(*self._vulkan, str(media), duration, self.threads,
+                raw, device = vulkan_transcribe(*self._vulkan, str(media), duration, self._auto_threads,
                                                 on_progress=on_progress)
                 result = _cpp_transcript(raw, duration)
                 logger.info("Whisper | {} | {}", self.model_name, device)
@@ -186,15 +190,19 @@ class Transcriber:
             raise TranscriptionError("Whisper falhou. Consulte o traceback no log da execução.") from error
 
 
+def _cpp_text(text: str) -> str:
+    return text.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace")
+
+
 def _cpp_transcript(raw: dict[str, Any], duration: float) -> Transcript:
     segments = []
     for entry in raw["transcription"]:
         times = entry["offsets"]
         start, end = max(0, times["from"] / 1000), min(duration, times["to"] / 1000)
-        text = entry["text"].strip()
+        text = _cpp_text(entry["text"]).strip()
         if end <= start or not text:
             continue
-        words: list[SpeechSpan] = []
+        tokens: list[tuple[float, float, str]] = []
         for token in entry.get("tokens", []):
             value, offsets = token["text"], token.get("offsets")
             if not offsets or not value.strip() or value.startswith("[_"):
@@ -202,11 +210,12 @@ def _cpp_transcript(raw: dict[str, Any], duration: float) -> Transcript:
             left, right = max(start, offsets["from"] / 1000), min(end, offsets["to"] / 1000)
             if right <= left:
                 continue
-            if words and not value[0].isspace():
-                previous = words[-1]
-                words[-1] = SpeechSpan(start=previous.start, end=max(previous.end, right), text=previous.text + value)
+            if tokens and not value[0].isspace():
+                word_start, word_end, word_text = tokens[-1]
+                tokens[-1] = (word_start, max(word_end, right), word_text + value)
             else:
-                words.append(SpeechSpan(start=left, end=right, text=value.strip()))
+                tokens.append((left, right, value.strip()))
+        words = [SpeechSpan(start=left, end=right, text=_cpp_text(word)) for left, right, word in tokens]
         segments.append(SpeechSegment(start=start, end=end, text=text, words=words or [
             SpeechSpan(start=start, end=end, text=text),
         ]))
@@ -223,4 +232,5 @@ def whisper_engine(runtime: RuntimeConfig) -> str:
             return "NVIDIA CUDA"
     except (ImportError, OSError, RuntimeError, ValueError):
         pass
-    return f"CPU Turbo ({whisper_threads(os.cpu_count(), runtime.notebook_eco_mode)} threads)"
+    threads = whisper_threads(os.cpu_count(), runtime.notebook_eco_mode, limit=runtime.whisper_cpu_threads)
+    return f"CPU Turbo ({threads} threads)"

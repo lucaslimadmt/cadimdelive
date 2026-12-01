@@ -8,7 +8,7 @@ from uuid import uuid4
 from filelock import Timeout
 import streamlit as st
 
-from src.editor.curated_processing import CuratedExport, RevisionRequest, relative_adjustment
+from src.editor.curated_processing import CuratedExport, RevisionRequest, relative_adjustment, revision_media, save_clip_text
 from src.editor.layout import VisualLayout
 from src.intelligence.scoring import Feedback
 from src.ui.design import badge, empty, header
@@ -19,14 +19,14 @@ from src.ui.inventory import show_dashboard
 from src.ui.jobs import REVIEW_ACTION, continue_publications, runner, schedule_priority, show_jobs
 from src.ui.settings import show_settings
 from src.ui.streamers import group_streamers, show_streamers
-from src.uploader.publication import UploadError
+from src.uploader.publication import UploadError, description_for
 from src.uploader.schedule import PUBLICATION_TIMEZONE, same_day_slot, schedule_slots
 from src.uploader.scheduler import (
     DESTINATIONS, RECOVERABLE, Destination, ReadyClip, UploadRecord, UploadStore, ready_clips, sync_clip_thumbnail,
 )
 from src.uploader.telegram_review import load_review_state
 from src.utils.atomic_files import atomic_write_text
-from src.utils.paths import STATE_DIR, TEMP_DIR
+from src.utils.paths import STATE_DIR
 from src.utils.config import AppConfig, ConfigurationError, load_configuration
 
 PAGES = ("Dashboard", "Streamers", "Gerar Clipes", "Aprovação", "Agendados", "Publicados", "Galeria", "Configurações")
@@ -43,8 +43,7 @@ STATUSES = {
 
 def _preview(clip: ReadyClip) -> None:
     st.video(str(clip.media))
-    st.write(clip.metadata.description)
-    st.caption(" ".join(clip.metadata.hashtags))
+    st.code(description_for(clip, platform="tiktok"), language=None, wrap_lines=True)
 
 
 def _generation() -> None:
@@ -68,9 +67,8 @@ def _clip_revision(metadata: CuratedExport, *, disabled: bool) -> None:
     if source.raw_start_seconds is None or source.raw_end_seconds is None:
         return
     vod = source.vod
-    filename = Path(source.media_file)
-    raw = TEMP_DIR / vod.streamer_slug / vod.id / "clips_raw" / filename.name
-    if filename.name != source.media_file or not raw.resolve().is_relative_to(TEMP_DIR.resolve()) or not raw.is_file():
+    raw = revision_media(source)
+    if raw is None:
         return
     key = metadata.clip_id
     prior = metadata.adjustment.layout if metadata.adjustment else None
@@ -82,8 +80,9 @@ def _clip_revision(metadata: CuratedExport, *, disabled: bool) -> None:
         mode = st.selectbox("Layout deste clipe", modes, index=modes.index(prior.layout_mode) if prior else 0,
                             format_func=labels.__getitem__, key=f"layout-{key}", disabled=disabled)
         duration = source.end_seconds - source.start_seconds
-        minimum = source.raw_start_seconds - source.start_seconds
-        maximum = source.raw_end_seconds - source.start_seconds
+        first, last = source.editable_window
+        minimum = first - source.start_seconds
+        maximum = last - source.start_seconds
         prefix = f"revision-{key}-{metadata.render_id}"
         offset_key, duration_key = f"{prefix}-offset", f"{prefix}-duration"
         if offset_key not in st.session_state:
@@ -113,11 +112,10 @@ def _clip_revision(metadata: CuratedExport, *, disabled: bool) -> None:
         final_duration = b.number_input("Duração final (s)", min_value=1.0,
                                         max_value=max(1.0, maximum - offset), step=.1, format="%.1f",
                                         key=duration_key, disabled=disabled)
-        title = st.text_input("Título do acontecimento", value=metadata.title, key=f"{prefix}-title",
-                              max_chars=140, disabled=disabled)
-        hook = st.text_input("Gancho", value=metadata.hook_phrase, key=f"{prefix}-hook", max_chars=88, disabled=disabled)
-        caption = st.text_area("Descrição da postagem", value=metadata.caption, key=f"{prefix}-caption",
-                               max_chars=680, disabled=disabled)
+        hook = st.text_input("Gancho", value=metadata.hook_phrase, key=f"{prefix}-hook", max_chars=88,
+                             disabled=disabled, help="Gancho manual de 2 a 10 palavras.")
+        speech_subtitles = st.checkbox("Legendas de fala", value=metadata.speech_subtitles, key=f"{prefix}-speech",
+                                       disabled=disabled, help="Aparecem em faixa própria e usam a transcrição salva.")
         region = None
         if mode == "split_webcam":
             box = prior.facecam() if prior else metadata.facecam
@@ -133,9 +131,9 @@ def _clip_revision(metadata: CuratedExport, *, disabled: bool) -> None:
                 layout = None if mode == "inherit" else VisualLayout(layout_mode=mode, webcam_box=region)
                 adjustment = relative_adjustment(source, offset, final_duration).model_copy(update={"layout": layout})
                 request = RevisionRequest(streamer_slug=vod.streamer_slug, vod_id=vod.id, stem=source.clip_stem,
-                                          adjustment=adjustment, title=title,
+                                          adjustment=adjustment,
                                           hook_phrase=hook if hook != metadata.hook_phrase else None,
-                                          caption=caption if caption != metadata.caption else None)
+                                          speech_subtitles=speech_subtitles)
                 path = STATE_DIR / "filas" / f"revisao-{uuid4().hex}.json"
                 atomic_write_text(path, request.model_dump_json())
                 runner().start(REVIEW_ACTION, str(path))
@@ -143,6 +141,22 @@ def _clip_revision(metadata: CuratedExport, *, disabled: bool) -> None:
             except (OSError, RuntimeError, ValueError) as error:
                 st.error(str(error))
             else:
+                st.rerun()
+
+
+def _clip_text(metadata: CuratedExport, *, disabled: bool) -> None:
+    with st.expander("Editar título e descrição"):
+        with st.form(f"copy-{metadata.clip_id}-{metadata.render_id}"):
+            title = st.text_input("Título do acontecimento", value=metadata.title, max_chars=140, disabled=disabled)
+            caption = st.text_area("Descrição da postagem", value=metadata.caption, max_chars=680, disabled=disabled)
+            submitted = st.form_submit_button("Salvar texto", disabled=disabled)
+        if submitted:
+            try:
+                save_clip_text(metadata, title, caption)
+            except (OSError, ValueError, Timeout) as error:
+                st.error(str(error))
+            else:
+                st.session_state["saved_notice"] = "Título e descrição salvos."
                 st.rerun()
 
 
@@ -274,6 +288,8 @@ def _review_cards(config: AppConfig, store: UploadStore, records: dict[str, Uplo
             if badges:
                 st.html('<div class="cadim-badges">' + "".join(badges) + "</div>")
             for record in related:
+                if record and record.provider == "buffer" and record.remote_id and record.status in RECOVERABLE | {"scheduled", "published"}:
+                    _refresh_buffer_card(store, record, running=running)
                 if record and record.status in RECOVERABLE:
                     recovery_cards.add(record.key)
                     _transfer_recovery(store, record, running=running, location="card")
@@ -293,7 +309,8 @@ def _review_cards(config: AppConfig, store: UploadStore, records: dict[str, Uplo
                     st.link_button("Abrir clipe original", str(source.url), key=f"community-{index}")
                 if clip.metadata.event_summary:
                     st.caption(clip.metadata.event_summary)
-                if all(record is None or record.status == "review" for record in related):
+                if all(record is None or record.status in {"review", "approved"} for record in related):
+                    _clip_text(clip.metadata, disabled=running)
                     _clip_revision(clip.metadata, disabled=running)
             pending = [platform for platform, record in zip(DESTINATIONS, related, strict=True)
                        if platform in platforms and (record is None or record.status == "review" or clip.approval_stale(record))]
@@ -432,6 +449,17 @@ def _refresh_youtube_card(store: UploadStore, record: UploadRecord, *, running: 
             st.rerun()
     if record.status == "scheduled" and record.can_verify_youtube and record.remote_channel_id:
         _transfer_recovery(store, record, running=running, location="card")
+
+
+def _refresh_buffer_card(store: UploadStore, record: UploadRecord, *, running: bool) -> None:
+    key = f"refresh-buffer-{record.key}-{record.updated_at.isoformat()}"
+    if st.button("Verificar no Buffer", key=key, disabled=running):
+        try:
+            st.session_state["saved_notice"] = store.refresh_buffer_attempt(record)
+        except (OSError, ValueError, Timeout, UploadError) as error:
+            st.warning(str(error))
+        else:
+            st.rerun()
 
 
 def _thumbnail_button(store: UploadStore, record: UploadRecord, clip: ReadyClip, config: AppConfig, *,

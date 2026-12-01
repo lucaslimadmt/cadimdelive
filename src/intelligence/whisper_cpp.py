@@ -66,7 +66,9 @@ def vulkan_transcribe(executable: Path, model: Path, media: str, duration: float
         ], cwd=executable.parent, timeout=max(15, min(1800, duration * 2)), on_line=event)
         if not backend:
             raise RuntimeError("whisper.cpp não confirmou um dispositivo Vulkan. " + " | ".join(diagnostics[-2:]))
-        data = json.loads(output.with_suffix(".json").read_text(encoding="utf-8"))
+        # Um token BPE pode conter só parte dos bytes de uma letra. Preserve os bytes
+        # até a transcrição juntar os tokens da palavra.
+        data = json.loads(output.with_suffix(".json").read_text(encoding="utf-8", errors="surrogateescape"))
         if not isinstance(data.get("transcription"), list):
             raise ValueError("O JSON do whisper.cpp não contém a transcrição.")
         label = "AMD Vulkan GPU" if re.search(r"amd|radeon", devices.get(backend[0], "")) else "Vulkan GPU"

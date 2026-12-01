@@ -6,6 +6,7 @@ from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from sqlite3 import Connection, IntegrityError
 from time import monotonic, sleep
 from typing import TYPE_CHECKING, Literal, Self
 from uuid import UUID
@@ -15,6 +16,7 @@ from loguru import logger
 from pydantic import AwareDatetime, BaseModel, Field, TypeAdapter, model_validator
 
 from src.editor.curated_processing import CuratedExport
+from src.editor.revision_sources import sweep_revision_sources
 from src.editor.processing import FinalClip
 from src.intelligence.scoring import CalibrationStore, Feedback
 from src.uploader.publication import (
@@ -22,9 +24,10 @@ from src.uploader.publication import (
 )
 from src.uploader.schedule import PUBLICATION_TIMEZONE, same_day_slot, schedule_slots
 from src.uploader.short_media import youtube_media
-from src.utils.atomic_files import atomic_write_text
+from src.utils.canonical_state import CanonicalState, default_state_dir
 from src.utils.channel_identity import streamer_slug
 from src.utils.config import AppConfig, ChannelsConfig, ConfigurationError, EnvironmentConfig, ScheduleConfig, load_environment, read_yaml
+from src.utils.cost_policy import allowed
 from src.utils.paths import OUTPUT_DIR, ROOT, STATE_DIR
 
 if TYPE_CHECKING:
@@ -125,37 +128,59 @@ def _youtube_confirmation(record: UploadRecord, video: dict) -> tuple[UploadReco
 
 
 class UploadStore:
-    def __init__(self, path: Path = STATE_DIR / "scheduled_clips.json") -> None:
-        self.path = path
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.lock = FileLock(str(path.with_suffix(".lock")), timeout=10)
+    def __init__(self, path: Path | None = None) -> None:
+        self.path = path if path is not None else default_state_dir() / "scheduled_clips.json"
+        self.database = CanonicalState(self.path.parent / "cadim.sqlite3")
 
-    def _read(self) -> UploadLedger:
+    def _import(self, connection: Connection) -> None:
+        def migrate() -> None:
+            try:
+                ledger = UploadLedger.model_validate_json(self.path.read_bytes())
+            except FileNotFoundError:
+                return
+            for record in ledger.clips.values():
+                self._store(connection, record)
+
+        self.database.import_once(connection, "scheduled_clips", migrate)
+
+    def _store(self, connection: Connection, record: UploadRecord) -> None:
+        clip_key = f"{record.streamer_slug}/{record.clip_id}"
+        render_id = str(record.render_id) if record.render_id else None
+        self.database.upsert_clip(connection, clip_key, render_id=render_id)
+        slot = record.slot.astimezone(UTC).isoformat() if record.slot is not None else None
         try:
-            return UploadLedger.model_validate_json(self.path.read_bytes())
-        except FileNotFoundError:
-            return UploadLedger()
+            connection.execute(
+                """INSERT INTO publish_job VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET render_id = excluded.render_id, slot = excluded.slot,
+                   status = excluded.status, payload = excluded.payload""",
+                (record.key, clip_key, record.platform, render_id, slot, record.status, record.model_dump_json()),
+            )
+        except IntegrityError as error:
+            if getattr(error, "sqlite_errorname", "") == "SQLITE_CONSTRAINT_UNIQUE":
+                raise ValueError("O horário já foi reservado nesta plataforma.") from error
+            raise
+
+    @staticmethod
+    def _lookup(connection: Connection, key: str) -> UploadRecord | None:
+        row = connection.execute("SELECT payload FROM publish_job WHERE key = ?", (key,)).fetchone()
+        return UploadRecord.model_validate_json(row[0]) if row else None
 
     def records(self) -> dict[str, UploadRecord]:
-        with self.lock:
-            return self._read().clips
+        with self.database.connect(write=True) as connection:
+            self._import(connection)
+            return {key: UploadRecord.model_validate_json(payload)
+                    for key, payload in connection.execute("SELECT key, payload FROM publish_job")}
 
     def save(self, record: UploadRecord, *, expected: UploadStatus | UploadRecord | None) -> None:
-        with self.lock:
-            ledger = self._read()
-            previous = ledger.clips.get(record.key)
+        with self.database.connect(write=True) as connection:
+            self._import(connection)
+            previous = self._lookup(connection, record.key)
             if isinstance(expected, UploadRecord):
                 if previous != expected:
                     raise ReviewChanged("A decisão foi atualizada antes do envio.")
             elif (previous.status if previous else None) != expected:
                 raise ValueError("O estado do clipe mudou. Atualize a fila.")
-            if record.slot is not None and any(
-                other.key != record.key and other.platform == record.platform and other.slot == record.slot
-                for other in ledger.clips.values()
-            ):
-                raise ValueError("O horário já foi reservado nesta plataforma.")
-            ledger.clips[record.key] = record
-            atomic_write_text(self.path, ledger.model_dump_json(indent=2) + "\n")
+            self._store(connection, record)
 
     def recover_transfer(self, attempt: UploadRecord, *, studio_checked: bool = False) -> None:
         can_check_remote = bool(attempt.can_verify_youtube and attempt.remote_channel_id)
@@ -207,6 +232,27 @@ class UploadStore:
                 self.save(updated, expected=attempt.status)
             return message
 
+    def refresh_buffer_attempt(self, attempt: UploadRecord, environment: EnvironmentConfig | None = None) -> str:
+        from src.uploader.buffer_api import BufferPublisher
+
+        if attempt.provider != "buffer" or not attempt.remote_id or attempt.status not in RESERVED:
+            raise ValueError("Este envio não tem um post do Buffer para conferir.")
+        status = BufferPublisher(environment or load_environment()).remote_status(attempt.remote_id)
+        with FileLock(str(UPLOAD_LOCK), timeout=0):
+            if self.records().get(attempt.key) != attempt:
+                raise ValueError("O envio mudou durante a conferência. Atualize a fila.")
+            if status == "sent":
+                target, message = "published", "O Buffer confirmou a publicação no TikTok."
+            elif status == "scheduled":
+                target, message = "scheduled", "O post ainda está agendado no Buffer."
+            elif status == "error":
+                target, message = "uncertain", "O Buffer informou falha. Abra o post no Buffer para conferir o motivo antes de reenviar."
+            else:
+                return f"O Buffer retornou '{status}'. Confira o post na fila do Buffer."
+            if attempt.status != target and attempt.status != "published":
+                self.save(attempt.model_copy(update={"status": target, "updated_at": datetime.now(UTC)}), expected=attempt)
+            return message
+
     def review_action(self, key: str, action: Literal["approve", "retry", "scheduled", "published"], *,
                       expected_attempt: UploadRecord | None = None) -> None:
         with FileLock(str(UPLOAD_LOCK), timeout=0):
@@ -233,33 +279,37 @@ class UploadStore:
         self, clip: "ReadyClip", destinations: list[Destination], status: Literal["approved", "discarded"],
         *, queue: PublicationQueue = "prioridade", feedback: Feedback | None = None,
     ) -> None:
-        with self.lock:
-            ledger = self._read()
-            changed = False
+        with self.database.connect(write=True) as connection:
+            self._import(connection)
+            changed: UploadRecord | None = None
             for platform in destinations:
                 record = clip.record(platform, status, queue=queue)
-                previous = ledger.clips.get(record.key)
+                previous = self._lookup(connection, record.key)
                 if previous is None or previous.status in {"review", "approved"}:
-                    ledger.clips[record.key] = record
-                    changed = True
+                    self._store(connection, record)
+                    changed = record
             if not changed:
                 raise ValueError("Este clipe já foi processado. Atualize a fila.")
-            atomic_write_text(self.path, ledger.model_dump_json(indent=2) + "\n")
             if feedback:
-                CalibrationStore().record(feedback)
+                calibration = CalibrationStore(database=self.database)
+                calibration.import_history(connection)
+                calibration.record_in(connection, feedback,
+                                      clip_key=f"{changed.streamer_slug}/{changed.clip_id}",
+                                      render_id=str(changed.render_id) if changed.render_id else None)
 
     def restore_clip(self, clip: "ReadyClip", *, calibration: CalibrationStore | None = None) -> None:
-        with FileLock(str(UPLOAD_LOCK), timeout=0), self.lock:
-            ledger = self._read()
+        with FileLock(str(UPLOAD_LOCK), timeout=0), self.database.connect(write=True) as connection:
+            self._import(connection)
             records = [clip.record(platform, "review") for platform in DESTINATIONS]
             rejected = [record for record in records
-                        if record.key in ledger.clips and ledger.clips[record.key].status == "discarded"]
+                        if (previous := self._lookup(connection, record.key)) and previous.status == "discarded"]
             if not rejected:
                 raise ValueError("Este clipe já saiu da lista de rejeitados.")
-            (calibration or CalibrationStore()).remove_rejection(clip.metadata.clip_id)
+            calibration = calibration or CalibrationStore(database=self.database)
+            calibration.import_history(connection)
+            calibration.remove_rejection_in(connection, clip.metadata.clip_id)
             for record in rejected:
-                ledger.clips[record.key] = record
-            atomic_write_text(self.path, ledger.model_dump_json(indent=2) + "\n")
+                self._store(connection, record)
 
 
 @dataclass(frozen=True)
@@ -473,7 +523,7 @@ def _clean_published_cloudinary_assets(store: UploadStore, records: dict[str, Up
                                      environment: EnvironmentConfig | None) -> None:
     pending = [record for record in records.values()
                if record.provider == "buffer" and record.status == "published" and record.cloudinary_asset]
-    if not pending or not environment:
+    if not pending or not environment or not allowed("cloudinary", "maintenance"):
         return
     from src.uploader.cloudinary_host import CloudinaryHost
 
@@ -560,6 +610,8 @@ def sync_publications(config: AppConfig, environment: EnvironmentConfig) -> Sche
         _reconcile_api_posts(store, records, config, environment, stats)
         _clean_published_cloudinary_assets(store, records, environment)
         _sync_youtube_thumbnails(store, list(ready_clips()), config, wait=False)
+        if freed := sweep_revision_sources(config, store.records()):
+            logger.info("Retenção | {} fonte(s) fora do prazo removida(s).", freed)
     return stats
 
 
@@ -583,6 +635,8 @@ def run_stage_four(config: AppConfig, *, priority_only: bool = False,
         if clip_id is None:
             _reconcile_api_posts(store, records, config, environment, stats)
             _clean_published_cloudinary_assets(store, records, environment)
+            if freed := sweep_revision_sources(config, store.records()):
+                logger.info("Retenção | {} fonte(s) fora do prazo removida(s).", freed)
         clips = list(ready_clips(on_invalid=count_invalid))
         if not clips:
             logger.info("Agendamento | nenhum clipe pronto em output.")

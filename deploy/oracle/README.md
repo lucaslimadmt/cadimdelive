@@ -8,6 +8,8 @@
 
 O serviço consulta o Telegram a partir da VM e usa as conexões HTTPS de saída. O Streamlit continua local no PC.
 
+Se já tem a VM, o [guia do coordenador da Fase Nove](../../docs/fase-nove-coordenador.md) mostra como delegar o render à GPU do PC pela mesma fila de revisão.
+
 ## 2. Copiar o código e instalar
 
 No PowerShell, abra a raiz do Cadim. Substitua os caminhos de exemplo pela chave SSH e pelo IP da sua VM.
@@ -15,7 +17,7 @@ No PowerShell, abra a raiz do Cadim. Substitua os caminhos de exemplo pela chave
 ```powershell
 $cadimChave = 'C:\caminho\chave-oracle.key'
 $cadimHost = 'IP_DA_VM'
-tar.exe -czf temp/cadim-oracle.tar.gz --exclude=__pycache__ src deploy/oracle main.py config.yaml canais.yaml requirements.txt .env.example
+tar.exe -czf temp/cadim-oracle.tar.gz --exclude=__pycache__ src deploy/oracle main.py config.yaml canais.yaml requirements.txt .env.example scripts/backup_estado.py docs/fase-dez-backup.md
 scp -i $cadimChave temp/cadim-oracle.tar.gz "ubuntu@${cadimHost}:~/"
 ssh -i $cadimChave "ubuntu@$cadimHost"
 ```
@@ -41,7 +43,7 @@ No `config.yaml` da VM, ajuste `runtime.hardware_video: false` para a A1. Se a c
 ## 3. Configurar e testar o Telegram
 
 1. Abra [@BotFather](https://t.me/BotFather), envie `/newbot` e crie um bot para a Oracle. Abra o chat privado do novo bot e envie `/start`. Se usar também o bot local, dê um token separado a cada ambiente para ambos receberem mensagens.
-2. Na VM, crie o arquivo privado e use seu editor. Informe `TELEGRAM_BOT_TOKEN`, pelo menos uma chave de `GEMINI_API_KEYS` e as integrações que já usa, quando necessárias. [Criação de bots](https://core.telegram.org/bots/tutorial)
+2. Na VM, crie o arquivo privado e use seu editor. Informe `TELEGRAM_BOT_TOKEN` e uma chave de `OPENROUTER_API_KEYS` para roteamento gratuito. O Ollama local é opcional e exige `OLLAMA_LOCAL_ENABLED=true` e um servidor com o modo nuvem desabilitado. [Criação de bots](https://core.telegram.org/bots/tutorial)
 
 ```bash
 umask 077
@@ -67,11 +69,13 @@ journalctl --user -u cadim-telegram.service -f
 
 Os MP4s finais, os checkpoints e as decisões ficam na VM. As prévias do Telegram usam uma cópia reduzida quando necessário. A primeira validação termina na aprovação manual.
 
+O serviço retoma os lotes do Telegram após reiniciar, respeitando a espera entre tentativas e o horário de renovação da cota. Se o log indicar outro processo lendo o mesmo bot, mantenha um único consumidor por token. Se indicar webhook ativo, desative-o na integração que o cadastrou e inicie o serviço novamente. O Cadim mantém a configuração do webhook intacta.
+
 ## 4. Habilitar a publicação após validar a revisão
 
-Para usar a VM também como agendador, configure o YouTube por API e o TikTok por Buffer. A VM precisa da autorização OAuth do mesmo canal do YouTube e das chaves do Buffer e da hospedagem. Os arquivos OAuth do PC são `data/profiles/youtube_oauth_client.json` e `data/profiles/youtube_oauth_token.json`. Transfira os arquivos necessários por SSH para a mesma pasta na VM e restrinja as permissões a `600`. Mantenha o material de teste na revisão até escolher a máquina responsável pela agenda.
+Para usar a VM também como agendador, configure o YouTube por API. Os arquivos OAuth do PC são `data/profiles/youtube_oauth_client.json` e `data/profiles/youtube_oauth_token.json`. Transfira os arquivos necessários por SSH para a mesma pasta na VM e restrinja as permissões a `600`. A publicação no TikTok pelo Buffer exige contas Free verificáveis no Buffer e no Cloudinary. Mantenha o material de teste na revisão até escolher a máquina responsável pela agenda.
 
-O histórico de publicação é local a cada ambiente. Se os dois enviam ao mesmo canal, mantenha um único agendador ativo e leve o histórico de reservas `data/state/scheduled_clips.json` de um ambiente para o outro antes de trocar, sempre com os agendadores parados. A primeira troca é direta com o histórico da VM vazio. Se os dois ambientes já tiverem registros próprios, confira os dois históricos antes de ativar o timer. O painel e a geração local continuam disponíveis no PC.
+O histórico de publicação fica no banco SQLite de cada ambiente. Até a implantação do coordenador, mantenha um único agendador ativo para cada conjunto de canais. Antes de mudar a máquina que publica, pare os agendadores e preserve o banco e os registros das duas máquinas para comparar as filas. Os JSONs antigos são arquivos da migração e deixam de receber novas decisões de publicação.
 
 ```bash
 .venv/bin/python main.py --verificar-sessoes
@@ -81,6 +85,10 @@ systemctl --user enable --now cadim-publicacao.timer
 ```
 
 **Aprovar** procura vaga no mesmo dia e informa o resultado no Telegram. O timer repõe a agenda de hora em hora, incluindo clipes guardados com **Reservar**. Para pausar a reposição, use `systemctl --user disable --now cadim-publicacao.timer`.
+
+## 5. Backup e recuperação do coordenador
+
+Para salvar o estado local da VM, execute `.venv/bin/python -m scripts.backup_estado criar` na raiz do projeto. Consulte o [guia de backup e restauração](../../docs/fase-dez-backup.md) para verificar o ZIP, aplicar retenção e enviar uma cópia opcional ao Google Drive.
 
 ## Testar só no PC
 

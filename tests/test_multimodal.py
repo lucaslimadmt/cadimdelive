@@ -28,6 +28,8 @@ from src.intelligence.transcriber import SpeechSegment, SpeechSpan, Transcript
 from src.intelligence.visual_scout import VisualBatch, Verdict, scout
 from src.transcriber.speakers import Speakers, Turn
 from src.utils.config import ChannelsConfig, EnvironmentConfig, load_configuration
+from src.utils.cost_policy import PROVIDERS, QuotaWaiting
+from src.utils.job_engine import JobEngine
 from src.utils.state_manager import StateManager
 from src.intelligence.curator import EDITORIAL_VERSION, CuratedClip, natural_window, window_transcript
 from test_panel_inventory import NOW, channel, vod
@@ -42,9 +44,21 @@ class Answer(BaseModel):
 
 
 ENV = EnvironmentConfig(gemini_api_keys=" g1,g2,g1 ", groq_api_keys="a,b", openrouter_api_keys="c")
+FREE = {"prompt": "0", "completion": "0", "request": "0", "image": "0"}
 
 
 class MultimodalTest(TestCase):
+    def setUp(self):
+        # Estes testes verificam também os contratos dos adaptadores legados, com transporte simulado.
+        legacy = patch.dict(PROVIDERS, {"gemini": frozenset({"inference"}), "groq": frozenset({"inference"})})
+        legacy.start()
+        self.addCleanup(legacy.stop)
+        scratch = TemporaryDirectory(dir="temp")
+        self.addCleanup(scratch.cleanup)
+        quota_path = patch("src.utils.cost_policy.STATE_DIR", Path(scratch.name))
+        quota_path.start()
+        self.addCleanup(quota_path.stop)
+
     def test_rotates_vision_credentials_between_batches(self):
         router = LLMRouter(ENV)
         with patch.object(router, "_request", return_value='{"ok":true}') as send:
@@ -101,7 +115,7 @@ class MultimodalTest(TestCase):
 
         def catalog(provider, *_):
             return ([{"id": "openai/gpt-oss-120b"}, {"id": "openai/gpt-oss-20b"}]
-                    if provider == "groq" else [{"id": "qwen/example:free"}])
+                    if provider == "groq" else [{"id": "qwen/example:free", "pricing": FREE}])
 
         with patch.object(router, "_request", side_effect=send), patch.object(router, "_catalog", side_effect=catalog):
             self.assertTrue(router.ask("mapping", "fases", Answer).ok)
@@ -137,9 +151,10 @@ class MultimodalTest(TestCase):
                 httpx.Response(404, request=httpx.Request("POST", "https://example.invalid")).raise_for_status()
             return '{"ok":true}'
 
-        models = [{"id": "llama/new:free"}, {"id": "qwen/new:free"}, {"id": "deepseek/new:free"},
+        models = [{"id": "llama/new:free", "pricing": FREE}, {"id": "qwen/new:free", "pricing": FREE},
+                  {"id": "deepseek/new:free", "pricing": FREE},
                   {"id": "deepseek/paid"},
-                  {"id": "deepseek/image:free", "architecture": {"output_modalities": ["image"]}}]
+                  {"id": "deepseek/image:free", "pricing": FREE, "architecture": {"output_modalities": ["image"]}}]
         with patch.object(router, "_request", side_effect=send), patch(
             "src.intelligence.llm_router.httpx.get",
             return_value=httpx.Response(200, json={"data": models},
@@ -156,19 +171,14 @@ class MultimodalTest(TestCase):
         error = httpx.HTTPStatusError("limite", request=request, response=httpx.Response(
             429, request=request, headers={"Retry-After": "120"},
         ))
-        with (patch("src.intelligence.llm_router.monotonic", return_value=100) as clock,
-              patch.object(router, "_catalog") as catalog, patch.object(router, "_request", side_effect=error) as send):
+        with (patch.object(router, "_catalog") as catalog, patch.object(router, "_request", side_effect=error) as send):
+            deadlines = set()
             for _ in range(51):
-                with self.assertRaises(RouterError):
+                with self.assertRaises(QuotaWaiting) as queued:
                     router.ask("editorial", "bloco", Answer)
-            self.assertEqual([call.args[2] for call in send.call_args_list], ["a", "b", "c"])
-            clock.return_value = 219
-            with self.assertRaisesRegex(RouterError, "em pausa"):
-                router.ask("editorial", "outro bloco", Answer)
-            clock.return_value = 220
-            with self.assertRaisesRegex(RouterError, "130s"):
-                router.ask("editorial", "retomada", Answer)
-            self.assertEqual(send.call_count, 6)
+                deadlines.add(queued.exception.retry_after)
+            self.assertEqual(len(deadlines), 1)
+            self.assertEqual([call.args[2] for call in send.call_args_list], ["a"])
         catalog.assert_not_called()
 
     def test_editorial_block_stops_retrying_after_its_time_budget(self):
@@ -180,7 +190,7 @@ class MultimodalTest(TestCase):
                 raise httpx.ReadTimeout("timeout")
 
             with patch.object(router, "_request", side_effect=slow_response) as send:
-                with self.assertRaisesRegex(RouterError, "Tempo limite deste bloco"):
+                with self.assertRaisesRegex(RouterError, "timeout de leitura"):
                     router.ask("editorial", "bloco", Answer)
             send.assert_called_once()
 
@@ -191,12 +201,30 @@ class MultimodalTest(TestCase):
             "error": {"metadata": {"limit_source": "upstream_provider_shared_pool"}},
         })
         error = httpx.HTTPStatusError("limite do modelo", request=request, response=response)
-        with (patch.object(router, "_catalog", return_value=[{"id": "qwen/reserva:free"}]),
+        with (patch.object(router, "_catalog", return_value=[{"id": "qwen/reserva:free", "pricing": FREE}]),
               patch.object(router, "_request", side_effect=[error, '{"ok":true}', '{"ok":true}']) as send):
             self.assertTrue(router.ask("editorial", "primeiro bloco", Answer).ok)
             self.assertTrue(router.ask("editorial", "próximo bloco", Answer).ok)
         self.assertEqual([call.args[1:3] for call in send.call_args_list],
                          [("openrouter/free", "a"), ("qwen/reserva:free", "a"), ("qwen/reserva:free", "a")])
+
+    def test_openrouter_402_pauses_video_model_and_keeps_free_text_available(self):
+        router = LLMRouter(EnvironmentConfig(openrouter_api_keys="a"))
+        request = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+        payment_required = httpx.HTTPStatusError("payment", request=request, response=httpx.Response(402, request=request))
+        entries = [{"id": "test/video:free", "pricing": FREE,
+                    "architecture": {"input_modalities": ["text", "video"], "output_modalities": ["text"]}}]
+        with TemporaryDirectory(dir="temp") as scratch:
+            video = Path(scratch) / "preview.mp4"
+            video.write_bytes(b"fixture")
+            with (patch.object(router, "_catalog", return_value=entries),
+                  patch.object(router, "_request", side_effect=[payment_required, '{"ok":true}']) as send):
+                with self.assertRaisesRegex(RouterError, "HTTP 402"):
+                    router.ask("editorial", "preview", Answer, videos=(video,))
+                with self.assertRaises(RouterError):
+                    router.ask("editorial", "outra preview", Answer, videos=(video,))
+                self.assertTrue(router.ask("editorial", "texto", Answer).ok)
+        self.assertEqual([call.args[1] for call in send.call_args_list], ["test/video:free", "openrouter/free"])
 
     def test_gemini_retries_project_specific_model_errors_then_uses_working_reserve(self):
         router = LLMRouter(EnvironmentConfig(gemini_api_keys="g1,g2"))
@@ -311,8 +339,9 @@ class MultimodalTest(TestCase):
         quota = httpx.HTTPStatusError("quota", request=request, response=httpx.Response(
             429, request=request, json={"error": {"message": "daily quota exceeded"}},
         ))
-        entries = [{"id": "test/text:free"}, {"id": "test/video-paid", "architecture": {"input_modalities": ["video"]}},
-                   {"id": "test/video:free", "architecture": {"input_modalities": ["text", "video"]}}]
+        entries = [{"id": "test/text:free", "pricing": FREE},
+                   {"id": "test/video-paid", "architecture": {"input_modalities": ["video"]}},
+                   {"id": "test/video:free", "pricing": FREE, "architecture": {"input_modalities": ["text", "video"]}}]
         with TemporaryDirectory() as directory:
             preview = Path(directory) / "preview.mp4"
             preview.write_bytes(b"video")
@@ -713,6 +742,11 @@ class MultimodalTest(TestCase):
                 saved = curation.read_curated(item)
                 self.assertEqual(saved.editorial_version, EDITORIAL_VERSION)
                 self.assertEqual(saved.clips[0].vision.layout_mode, "full_cam_irl")
+                with state.database.connect() as connection:
+                    traced = connection.execute(
+                        "SELECT job.status, candidate.status FROM job JOIN candidate ON job.key = candidate.job_key",
+                    ).fetchall()
+                    self.assertEqual(traced, [("done", "curated")])
                 self.assertEqual(saved.clips[0].features.narrative_score, .9)
                 self.assertEqual(curation.read_progress(item).step, 6)
                 self.assertEqual(download.call_args.kwargs["section"], (6.0, 85.0))
@@ -752,6 +786,9 @@ class MultimodalTest(TestCase):
              "view_count": 120, "title": "A reação que o chat escolheu"},
         ], source, channel_slug="sample")
         editorial_clip = CuratedClip.model_validate(RESPONSE)
+        pause = QuotaWaiting("openrouter", datetime.now(GEMINI_QUOTA_ZONE) + timedelta(minutes=5))
+        partial_result = PartialEditorial(str(pause), [])
+        partial_result.__cause__ = pause
         config = load_configuration()[0]
         channels = ChannelsConfig(channels=[channel_config])
 
@@ -772,7 +809,7 @@ class MultimodalTest(TestCase):
                   patch.object(curation, "collect_replay", return_value=ReplayIndex()),
                   patch.object(curation, "community_signals", side_effect=[signals, []]),
                   patch.object(curation, "curate_multimodal", side_effect=[
-                      PartialEditorial("Cota diária esgotada", []), [editorial_clip],
+                      partial_result, [editorial_clip],
                   ]), patch.object(curation, "download_media", side_effect=transfer),
                   patch.object(MediaTools, "resolve", return_value=TOOLS)):
                 self.assertEqual(curation.curate_queue(queue, config, channels, ENV), 1)
@@ -780,14 +817,59 @@ class MultimodalTest(TestCase):
                 self.assertEqual(len(saved.clips), 1)
                 self.assertEqual(saved.clips[0].community_clip.views, 120)
                 self.assertIn(saved.clips[0].media_stem, saved.downloaded)
-                self.assertEqual(curation.read_progress(item).status, "analise_incompleta")
+                self.assertEqual(curation.read_progress(item).status, "WAITING_QUOTA")
+                self.assertEqual(curation.read_progress(item).retry_after, pause.retry_after)
                 self.assertFalse(state.recent_history())
 
-                self.assertEqual(curation.curate_queue(queue, config, channels, ENV), 0)
+                self.assertEqual(curation.curate_queue(queue, config, channels, ENV), 1)
+                with patch.object(curation, "JobEngine", side_effect=lambda database: JobEngine(
+                    database, now=lambda: pause.retry_after + timedelta(seconds=1),
+                )):
+                    self.assertEqual(curation.curate_queue(queue, config, channels, ENV), 0)
                 saved = curation.read_curated(item)
                 self.assertEqual([clip.community_clip is not None for clip in saved.clips], [True, False])
                 self.assertEqual(len(saved.downloaded), 2)
                 self.assertEqual(state.recent_history()[0].clips_count, 2)
+
+    def test_partial_editorial_resume_keeps_confirmed_clips_and_media(self):
+        channel_config = channel("youtube")
+        item = item_fixture()
+        queue = CollectionQueue(items=[item])
+        confirmed = CuratedClip.model_validate(RESPONSE)
+        overlapping = confirmed.model_copy(update={"end_time": confirmed.end_time + 2})
+        with TemporaryDirectory(dir="temp") as scratch:
+            root = Path(scratch).resolve()
+            folder = root / item.item.streamer_slug / item.item.id
+            state = StateManager(root / "processed_vods.json")
+            prepared = curation.Prepared(curation.TranscriptArtifact(
+                snapshot="test", duration_seconds=180, language="pt", segments=[],
+            ), [])
+            with (patch.object(curation, "TEMP_DIR", root), patch.object(curation, "vod_directory", return_value=folder),
+                  patch.object(curation, "StateManager", return_value=state),
+                  patch.object(curation, "_prepare", return_value=prepared),
+                  patch.object(curation, "collect_replay", return_value=ReplayIndex()),
+                  patch.object(curation, "_download_curated_cuts") as transfer,
+                  patch.object(curation, "curate_multimodal", side_effect=[
+                      PartialEditorial("HTTP 402", [confirmed]), PartialEditorial("HTTP 402", [overlapping]), [],
+                  ]), patch.object(MediaTools, "resolve", return_value=TOOLS)):
+                def remember_media(_plan, directory, manifest, _tools, **_options):
+                    for clip in manifest.clips:
+                        manifest.downloaded.setdefault(clip.media_stem, "historico.mp4")
+                    curation._save_cuts(directory / "curated_clips.json", manifest, state.database)
+
+                transfer.side_effect = remember_media
+                config = load_configuration()[0]
+                channels = ChannelsConfig(channels=[channel_config])
+                for _ in range(2):
+                    self.assertEqual(curation.curate_queue(queue, config, channels, ENV), 1)
+                    saved = curation.read_curated(item)
+                    self.assertEqual(saved.clips, [confirmed])
+                    self.assertEqual(saved.downloaded, {confirmed.media_stem: "historico.mp4"})
+                    self.assertFalse(saved.complete)
+                    self.assertFalse(state.recent_history())
+                self.assertEqual(transfer.call_count, 2)
+                self.assertEqual(curation.curate_queue(queue, config, channels, ENV), 0)
+                self.assertEqual(curation.read_curated(item).clips, [])
 
     def test_complete_pipeline_renders_queue_and_never_invokes_publishing(self):
         from src.pipeline import run_complete

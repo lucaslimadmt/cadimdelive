@@ -2,11 +2,13 @@
 
 import json
 import re
-from contextlib import closing
 from typing import Self
 
 from httpx import RequestError
 from loguru import logger
+from src.intelligence.local_inference import local_chat
+from src.utils.cost_policy import allowed, require
+from src.utils.provider_conflicts import log_conflict
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from src.crawler.surgical_downloader import SegmentMetadata
@@ -145,6 +147,7 @@ class ChiefEditor:
         self._ollama_unavailable = False
 
     def _gemini(self, prompt: str) -> str:
+        require("gemini", "inference")
         from google import genai
         from google.genai import types
 
@@ -165,14 +168,7 @@ class ChiefEditor:
         return response.text or ""
 
     def _ollama(self, prompt: str) -> str:
-        from ollama import Client
-
-        with closing(Client(host="http://127.0.0.1:11434", timeout=120)) as client:
-            response = client.chat(
-                model=self.environment.ollama_model, messages=[{"role": "user", "content": prompt}],
-                format=EditDecision.model_json_schema(), options={"temperature": 0.2, "num_ctx": 8192},
-            )
-        return response.message.content or ""
+        return local_chat(self.environment.ollama_model, prompt, EditDecision, 120)
 
     def decide(
         self, transcript: Transcript, segment: SegmentMetadata, config: AppConfig, *,
@@ -187,7 +183,7 @@ class ChiefEditor:
 
         prompt = _prompt(transcript, segment, config, duration, topic, starts, ends)
         backends = []
-        if self.environment.gemini_api_key and not self._gemini_unavailable:
+        if self.environment.gemini_api_key and allowed("gemini", "inference") and not self._gemini_unavailable:
             backends.append((f"gemini/{GEMINI_MODEL}", self._gemini))
         if not self._ollama_unavailable:
             backends.append((f"ollama/{self.environment.ollama_model}", self._ollama))
@@ -198,6 +194,8 @@ class ChiefEditor:
                 )
             except Exception as error:
                 status = getattr(error, "status_code", None) or getattr(error, "code", None)
+                if call == self._gemini and status == 409:
+                    log_conflict("gemini", "generateContent", "request_conflict")
                 logger.warning("Editor Chefe | {} indisponível ou resposta inválida ({}, status {}).",
                                name, type(error).__name__, status if isinstance(status, int) else "—")
                 # Evita repetir limites de cota ou conexão recusada a cada arquivo do lote.

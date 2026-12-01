@@ -68,7 +68,7 @@ class EngagementLayoutTest(TestCase):
         self.assertEqual([(clip.start_time, clip.end_time, clip.community_clip.views) for clip in clips],
                          [(30, 52, 500), (80, 102, 200), (130, 152, 100)])
         self.assertEqual(str(clips[0].community_clip.url), "https://kick.com/sample/clips/clip_one")
-        self.assertEqual(clips[0].raw_window, (25, 57))
+        self.assertEqual(clips[0].raw_window, (15, 67))
         own = make_clip(0, 90)
         self.assertEqual(combine_cuts(clips, [make_clip(30, 99), own]), [*clips, own])
         self.assertFalse(community_cuts(signals, [(40, 75)]))

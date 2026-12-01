@@ -13,6 +13,8 @@ from unicodedata import combining, normalize
 
 import httpx
 from loguru import logger
+from src.utils.cost_policy import require
+from src.utils.provider_conflicts import log_conflict
 from pydantic import AliasChoices, BaseModel, BeforeValidator, Field, ValidationError, field_validator, model_validator
 
 from src.crawler.models import Vod
@@ -74,21 +76,28 @@ _ASR_MARKERS = re.compile(
 _COUNTING_TERMS = set("zero um uma dois duas tres quatro cinco seis sete oito nove dez onze doze".split())
 
 
-def validate_hook(value: str) -> str:
+_LIVE_LEAD = re.compile(r"^(?:na\s+live\b\s*[:–—,-]?\s*)+", re.IGNORECASE)
+
+
+def clean_event_title(value: str) -> str:
+    return _LIVE_LEAD.sub("", " ".join(value.split())).strip(" :–—-")
+
+
+def validate_hook(value: str, *, min_words: int = 4) -> str:
     line = " ".join(value.split())
     terms = _terms(line)
-    if (not 4 <= len(line.split()) <= 10 or len(line) > 88
-        or sum(term.isalpha() for term in terms) < 3
+    if (not min_words <= len(line.split()) <= 10 or len(line) > 88
+        or sum(term.isalpha() for term in terms) < min(3, min_words)
         or set(terms) <= _COUNTING_TERMS
         or re.search(r"https?://|www\.|[#@<>]", line, re.IGNORECASE)
         or _ASR_MARKERS.search(line) or _RAW_LANGUAGE.intersection(terms)
         or "foda se" in " ".join(terms) or re.search(r"\b(\w+)(?: \1){2,}\b", " ".join(terms))):
-        raise ValueError("Use um gancho editorial de 4 a 10 palavras, até 88 caracteres, sem palavrões ou marcas de transcrição.")
+        raise ValueError(f"Use um gancho de {min_words} a 10 palavras, até 88 caracteres, sem palavrões ou marcas de transcrição.")
     return line
 
 
-def validate_opening_hook(value: str, opening: list[str]) -> str:
-    hook = validate_hook(value)
+def validate_opening_hook(value: str, opening: list[str], *, min_words: int = 4) -> str:
+    hook = validate_hook(value, min_words=min_words)
     terms = _terms(hook)
     # Pontuação, caixa e acentos não disfarçam a cópia da fala inicial.
     if len(opening) >= 4 and any(
@@ -201,12 +210,15 @@ class CuratedClip(ClipProposal):
     features: Features | None = None
     phase: str = ""
     hook_phrase: Annotated[str, Field(max_length=88, validation_alias=AliasChoices("hook_phrase", "hook_text"))]
+    hook_is_manual: bool = False
 
     event_summary: str | None = None
+    editorial_candidate_id: str | None = None
     community_clip: CommunityClip | None = None
     adjustment: ClipAdjustment | None = None
     raw_start: Offset | None = None
     raw_end: Offset | None = None
+    speech_subtitles: bool | None = None
 
     @property
     def raw_window(self) -> tuple[float, float]:
@@ -226,6 +238,8 @@ class CuratedClip(ClipProposal):
             raise ValueError("O ajuste precisa permanecer dentro do intervalo bruto.")
         if not self.hook_phrase and self.community_clip is None:
             raise ValueError("Preencha o gancho editorial.")
+        if self.hook_phrase:
+            validate_hook(self.hook_phrase, min_words=2 if self.hook_is_manual else 3 if self.community_clip else 4)
         return self
 
     @field_validator("hook_phrase", mode="before")
@@ -233,7 +247,7 @@ class CuratedClip(ClipProposal):
     def hook(cls, value: object) -> str:
         if not isinstance(value, str):
             raise ValueError("O gancho deve ser um texto.")
-        return validate_hook(value) if value.strip() else ""
+        return validate_hook(value, min_words=2) if value.strip() else ""
 
 def _repair_hook(clip: ClipProposal, opening: list[str], *, max_words: int = 8, min_words: int = 4) -> str:
     def fit(text: str) -> str:
@@ -526,6 +540,7 @@ class GeminiCurator:
 
     def _generate(self, model: str, key: str, prompt: str, timeout: float,
                   images: tuple[bytes, ...] = ()) -> GeminiClips:
+        require("gemini", "inference")
         from google import genai
         from google.genai import types
 
@@ -584,6 +599,9 @@ class GeminiCurator:
                                model, index + 1, error.error_count())
             except Exception as error:
                 status = getattr(error, "code", None) or getattr(error, "status_code", None)
+                if status == 409:
+                    log_conflict("gemini", "generateContent", "inline_conflict" if images else "request_conflict")
+                    raise CurationError("Conflito na chamada Gemini. Os blocos concluídos foram preservados.") from None
                 if status == 404:
                     self.unavailable_models.add(model)
                 if status in (404, 429, 503):

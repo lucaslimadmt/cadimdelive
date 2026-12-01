@@ -26,6 +26,7 @@ def main() -> int:
     parser.add_argument("--editar", action="store_true", help="Transforma trechos brutos em clipes verticais.")
     parser.add_argument("--renderizar-curados", action="store_true", help="Renderiza os cortes curados locais em 9:16.")
     parser.add_argument("--fila-edicao", type=Path, help="Limita --renderizar-curados à seleção do painel.")
+    parser.add_argument("--somente-clipes-novos", action="store_true", help="Edita apenas cortes sem exportação concluída.")
     parser.add_argument("--coletar-fila", type=Path, help="Coleta a seleção de VODs e lives do painel.")
     parser.add_argument("--curar-fila", type=Path, help="Transcreve e baixa apenas os cortes curados da fila.")
     parser.add_argument("--curar-agendado", type=Path, help="Cura e renderiza uma fila dentro da janela de São Paulo.")
@@ -38,6 +39,7 @@ def main() -> int:
     parser.add_argument("--proxima-vaga", action="store_true", help=SUPPRESS)
     parser.add_argument("--pipeline", action="store_true", help="Executa a curadoria multimodal e a edição até a revisão.")
     parser.add_argument("--fila-pipeline", type=Path, help="Fila explícita para --pipeline.")
+    parser.add_argument("--retomar-pendencias", action="store_true", help="Retoma os trabalhos locais que já podem executar.")
     parser.add_argument("--revisar-clipe", type=Path, help="Aplica o ajuste de um clipe e renderiza sua prévia.")
     parser.add_argument("--telegram", action="store_true", help="Acompanha os novos clipes e recebe revisão pelo Telegram.")
     parser.add_argument("--telegram-nuvem", action="store_true", help="Recebe lotes de VODs e revisão pelo Telegram.")
@@ -56,6 +58,8 @@ def main() -> int:
         parser.error("--proxima-vaga exige --clipe-prioritario.")
     if args.fila_edicao and not args.renderizar_curados:
         parser.error("--fila-edicao exige --renderizar-curados.")
+    if args.somente_clipes_novos and not args.renderizar_curados:
+        parser.error("--somente-clipes-novos exige --renderizar-curados.")
 
     try:
         config, channels, environment = load_configuration()
@@ -96,7 +100,7 @@ def main() -> int:
         times = ", ".join(slot.strftime("%H:%M") for slot in schedule_slots(config.schedule, day))
         print(f"Prévia de {day:%d/%m/%Y} (America/Sao_Paulo) — {times}")
 
-    actionable = (args.pipeline or args.calibrar or args.garimpar or args.editar or args.agendar
+    actionable = (args.pipeline or args.retomar_pendencias or args.calibrar or args.garimpar or args.editar or args.agendar
                   or args.login_browser or args.verificar_sessoes or args.sincronizar_publicacao
                   or args.conectar_youtube or args.listar_canais_buffer
                   or args.coletar_fila or args.curar_fila or args.curar_agendado
@@ -119,13 +123,14 @@ def main() -> int:
                 from src.editor.curated_processing import start_export_round
 
                 start_export_round()
-            if args.curar_fila or args.curar_agendado or args.renderizar_curados or args.pipeline:
+            if (args.curar_fila or args.curar_agendado or args.pipeline
+                    or (args.renderizar_curados and not args.somente_clipes_novos)):
                 from src.editor.curated_renderer import RENDER_VERSION
                 from src.intelligence.curator import MULTIMODAL_VERSIONS, active_editorial_version
                 from src.utils.editorial_cleanup import retire_editorial_versions
 
                 retire_editorial_versions(active_editorial_version(environment), RENDER_VERSION,
-                                          compatible=MULTIMODAL_VERSIONS, compatible_renders={6, 7, 8})
+                                          compatible=MULTIMODAL_VERSIONS, compatible_renders={6, 7, 8, 9, 10, 11})
             if args.login_browser:
                 with BrowserUploader(config.publishing.youtube_made_for_kids) as browser:
                     browser.login()
@@ -156,6 +161,10 @@ def main() -> int:
 
                 queue = CollectionQueue.model_validate_json(args.fila_pipeline.read_bytes()) if args.fila_pipeline else None
                 return run_complete(config, channels, environment, queue)
+            if args.retomar_pendencias:
+                from src.pipeline import resume_pending
+
+                return resume_pending(config, channels, environment)
             if args.revisar_clipe:
                 from src.editor.curated_processing import RevisionRequest, revise_clip
 
@@ -205,7 +214,7 @@ def main() -> int:
 
                     queue = CollectionQueue.model_validate_json(args.fila_edicao.read_bytes())
                     manifests = queued_manifests(queue)
-                failures += render_curated(config, channels, manifests=manifests)
+                failures += render_curated(config, channels, manifests=manifests, only_pending=args.somente_clipes_novos)
             if args.agendar:
                 from src.uploader.telegram_review import notify_publication
 

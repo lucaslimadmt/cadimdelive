@@ -62,6 +62,27 @@ Without SMTP on an HTTPS site, no reset emails can be sent.
 
 ### Mobile pilot
 
+The separate Modal pilot is in `deploy/modal_pilot.py`. It processes one
+finished VOD of up to 15 minutes, in Portuguese, and keeps the results in the
+private `peakcut-mobile-pilot` volume. It uses the existing PeakCut engine and
+has no connected posting accounts. The installer, mobile queue and Drive
+upload are separate from this worker test.
+
+Create a Modal Secret named `peakcut-mobile-ai` in the same workspace. Set
+`PEAKCUT_AI_PROVIDER=gemini`, `PEAKCUT_AI_KEY` and `PEAKCUT_AI_MODELS` with a
+model available to your key. Keep the values in Modal Secrets. From the mobile
+checkout's `PeakCut` directory, run:
+
+```powershell
+modal run --detach deploy/modal_pilot.py --url "https://your-video-link"
+```
+
+This starts paid-metered compute. The local runner requires the billing
+summary to be below US$24, leaving room below the workspace's US$25 limit.
+Check the configured workspace budget in Modal before starting. Review the
+result and billed cost before increasing the VOD length.
+
+- For a persistent VM deployment instead of Modal, follow the steps below.
 - Start with one Linux VM and one VOD worker. Set `PEAKCUT_JOB_WORKERS=1`,
   `PEAKCUT_ASR_THREADS=2` and `PEAKCUT_UPDATE_CHECK=0` in the VM's `.env`.
   Use the fork's Docker image and leave the desktop installation running

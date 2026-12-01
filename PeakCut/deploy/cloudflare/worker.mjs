@@ -1,40 +1,57 @@
+function backendUnavailable() {
+  return Response.json({ detail: "O servidor completo do PeakCut ainda está indisponível." }, {
+    status: 503, headers: { "Cache-Control": "no-store" },
+  });
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    const route = url.pathname;
-    const login = request.method === "GET" && route === "/login";
-    const allowed = login || (request.method === "POST" && route === "/jobs")
-      || (["GET", "HEAD"].includes(request.method) && (route === "/status" || /^\/clips\/[\w-]+\/[\w.-]+\.mp4$/.test(route)));
-    if (!allowed) return new Response("Not found", { status: 404 });
-    if (request.method === "POST" && (request.headers.get("origin") !== url.origin
-      || request.headers.get("x-peakcut-mobile") !== "1")) {
-      return new Response("Forbidden", { status: 403 });
+    const path = url.pathname;
+    const reading = ["GET", "HEAD"].includes(request.method);
+    if (reading && path === "/") return Response.redirect(new URL("/app", url), 302);
+    if (reading && (path === "/app" || path.startsWith("/app/"))) {
+      return env.ASSETS.fetch(new Request(new URL("/", url), { method: request.method }));
     }
 
     let upstream;
     try {
-      upstream = new URL(env.MODAL_ORIGIN);
+      upstream = new URL(env.PEAKCUT_BACKEND_ORIGIN);
       if (upstream.protocol !== "https:" || !upstream.hostname.endsWith(".modal.run")
         || upstream.username || upstream.password || upstream.port || upstream.pathname !== "/"
-        || upstream.search || upstream.hash) throw new Error();
+        || upstream.search || upstream.hash) return backendUnavailable();
     } catch {
-      return Response.json({ detail: "O processamento no Modal ainda não foi conectado." }, { status: 503 });
+      return backendUnavailable();
     }
-    upstream.pathname = login ? "/status" : route;
+
+    if (!reading && request.method !== "OPTIONS" && request.headers.get("origin") !== url.origin) {
+      return new Response("Forbidden", { status: 403 });
+    }
+    upstream.pathname = path;
+    upstream.search = url.search;
     const headers = new Headers();
-    for (const name of ["Authorization", "Content-Type", "Range", "X-PeakCut-Mobile"]) {
+    for (const name of ["Authorization", "Accept", "Content-Type", "Cookie", "If-None-Match",
+      "If-Modified-Since", "Origin", "Range", "Sec-Fetch-Site", "X-Requested-With"]) {
       if (request.headers.has(name)) headers.set(name, request.headers.get(name));
     }
+    headers.set("X-Forwarded-Host", url.host);
+    headers.set("X-Forwarded-Proto", url.protocol.slice(0, -1));
     try {
       const response = await fetch(upstream, {
         method: request.method, headers, body: request.body, redirect: "manual",
       });
-      if (login && response.ok) return new Response(null, { status: 303, headers: { Location: "/" } });
-      const result = new Response(response.body, response);
-      result.headers.set("Cache-Control", "private, no-store");
-      return result;
+      const outgoing = new Response(response.body, response);
+      outgoing.headers.set("Cache-Control", "private, no-store");
+      const location = response.headers.get("location");
+      if (location) {
+        const next = new URL(location, upstream);
+        if (next.origin === upstream.origin) {
+          outgoing.headers.set("location", next.pathname + next.search + next.hash);
+        }
+      }
+      return outgoing;
     } catch {
-      return Response.json({ detail: "O processamento no Modal está indisponível." }, { status: 502 });
+      return backendUnavailable();
     }
   },
 };

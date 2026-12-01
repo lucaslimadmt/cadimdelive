@@ -1,11 +1,12 @@
-import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { copyFile, mkdir } from "node:fs/promises";
 
 const local = path => new URL(path, import.meta.url);
 await mkdir(local("./public/brand/"), { recursive: true });
-await copyFile(local("../mobile_pilot.html"), local("./public/index.html"));
-for (const size of [192, 512]) {
-  const name = `peakcut-${size}.png`;
+await mkdir(local("./public/assets/"), { recursive: true });
+await copyFile(local("../../web/index.html"), local("./public/index.html"));
+for (const name of ["favicon.svg", "logo-light.svg", "logo.svg", "peakcut-192.png", "peakcut-512.png"]) {
   await copyFile(local(`../../web/brand/${name}`), local(`./public/brand/${name}`));
 }
-const manifest = JSON.parse(await readFile(local("../../web/peakcut.webmanifest"), "utf8"));
-await writeFile(local("./public/peakcut.webmanifest"), JSON.stringify({ ...manifest, id: "/", start_url: "/" }));
+for (const name of ["peakcut.webmanifest", "gradient-ascii.js"]) {
+  await copyFile(local(`../../web/${name}`), local(`./public/assets/${name}`));
+}

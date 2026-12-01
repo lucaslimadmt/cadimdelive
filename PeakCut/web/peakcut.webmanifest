@@ -1,0 +1,14 @@
+{
+  "id": "/app",
+  "name": "PeakCut",
+  "short_name": "PeakCut",
+  "start_url": "/app",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#1E1612",
+  "background_color": "#1E1612",
+  "icons": [
+    {"src": "/brand/peakcut-192.png", "sizes": "192x192", "type": "image/png"},
+    {"src": "/brand/peakcut-512.png", "sizes": "512x512", "type": "image/png"}
+  ]
+}

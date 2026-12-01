@@ -4,12 +4,14 @@ import json
 import os
 import sys
 import tempfile
+from io import BytesIO
 
 os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-local-")
 os.environ.update(DATABASE_URL="", PEAKCUT_ACCOUNTS="0", PEAKCUT_AI_PROVIDER="gemini", PEAKCUT_AI_MODELS="", PEAKCUT_AI_KEY="",
                   PEAKCUT_AI_KEY_FILE="", PEAKCUT_AI_BASE_URL="", PEAKCUT_PUBLIC_URL="http://127.0.0.1:8765")
 sys.path.insert(0, ".")
 from fastapi.testclient import TestClient  # noqa: E402
+from PIL import Image  # noqa: E402
 
 from studio import ai, config, db, server  # noqa: E402
 
@@ -28,6 +30,17 @@ def check(name, got, want=True):
 
 # ---- no sign-in anywhere
 check("the dashboard opens with no sign-in", c.get("/app").status_code, 200)
+check("the dashboard links to the mobile app manifest",
+      '<link rel="manifest" href="/assets/peakcut.webmanifest">' in c.get("/app").text)
+manifest_response = c.get("/assets/peakcut.webmanifest")
+check("the manifest is served as app metadata", manifest_response.headers.get("content-type"), "application/manifest+json")
+manifest = manifest_response.json()
+check("the installed app opens the dashboard in its own window",
+      (manifest["start_url"], manifest["display"]), ("/app", "standalone"))
+for icon in manifest["icons"]:
+    result = c.get(icon["src"])
+    with Image.open(BytesIO(result.content)) as image:
+        check(f"the app icon matches {icon['sizes']}", f"{image.width}x{image.height}", icon["sizes"])
 check("the front page goes straight to the dashboard", (c.get("/").status_code, c.get("/").headers.get("location")), (303, "/app"))
 check("the sign-in page goes to the dashboard", (c.get("/login").status_code, c.get("/signup").status_code, c.get("/reset").status_code), (303, 303, 303))
 st = c.get("/api/status").json()

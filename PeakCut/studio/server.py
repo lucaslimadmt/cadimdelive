@@ -23,7 +23,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from . import admin as admins
-from . import campaigns, discover
+from . import campaigns, discover, modal_usage
 from . import account, load, shortcut, updates
 from . import (accounts, ai, alerts, auth, brain, buffer, config, creators, ctx, db, jobs, live, media, posting,
                profiles, render, safe, templates, transcribe, usage)
@@ -603,6 +603,9 @@ def brand(name: str):
 
 @app.get("/assets/{name}")
 def asset(name: str):
+    if name == "peakcut.webmanifest":
+        return FileResponse(WEB / name, media_type="application/manifest+json",
+                            headers={"Cache-Control": "public, no-cache"})
     if not re.fullmatch(r"[\w\-]+\.js", name) or not (WEB / name).is_file():
         raise HTTPException(404)
     return FileResponse(WEB / name, media_type="text/javascript", headers={"Cache-Control": "public, max-age=86400, stale-while-revalidate=604800"})
@@ -2310,8 +2313,14 @@ async def meta_removal(request: Request):
 
 # ================================================================ posting, accounts, settings
 @app.get("/api/overview")
-def overview():
-    return posting.overview()
+def overview(request: Request):
+    result = posting.overview()
+    user = getattr(request.state, "user", None)
+    if user and user.is_admin and not user.disabled:
+        usage = modal_usage.status()
+        if usage is not None:
+            result["modal_usage"] = usage
+    return result
 
 
 @app.get("/api/settings")

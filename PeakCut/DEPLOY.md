@@ -60,6 +60,25 @@ Without SMTP on an HTTPS site, no reset emails can be sent.
 
 ## Good to know
 
+### Mobile pilot
+
+- Start with one Linux VM and one VOD worker. Set `PEAKCUT_JOB_WORKERS=1`,
+  `PEAKCUT_ASR_THREADS=2` and `PEAKCUT_UPDATE_CHECK=0` in the VM's `.env`.
+  Use the fork's Docker image and leave the desktop installation running
+  independently during the pilot. Keep publication paused or accounts
+  disconnected until the VM's clip generation is verified.
+- Leave the app port bound to loopback. Give the phone an HTTPS address that it
+  trusts, with private network access or an identity check at the HTTPS proxy.
+  Keep PeakCut accounts enabled. The VM needs outbound access to the VOD source
+  and to the configured AI provider.
+- Open `/app` on the phone, sign in, and install it from the browser menu
+  (Safari: Share → Add to Home Screen). The phone sends commands and plays
+  previews. The VM downloads, transcribes and renders after the phone closes the app.
+- Check `/healthz` on the server. From mobile data, submit a short VOD with the
+  desktop switched off, close the app, and reopen it to verify the job advanced.
+  Then test one long VOD and record time to first clip, total time and peak disk use
+  before increasing concurrency.
+
 - **Data**: everything lives in two Docker volumes, `pgdata` (accounts, AI usage) and `data` (videos, clips).
   Back both up. `docker compose exec db pg_dump -U peakcut peakcut > backup.sql` dumps the database.
 - **Capacity**: `PEAKCUT_JOB_WORKERS` is how many videos are processed at once; `PEAKCUT_MAX_LIVE` is how many live

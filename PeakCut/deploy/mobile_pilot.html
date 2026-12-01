@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#1e1612">
+  <link rel="manifest" href="/peakcut.webmanifest">
+  <link rel="apple-touch-icon" href="/brand/peakcut-192.png">
+  <title>PeakCut Mobile</title>
+  <style>
+    * { box-sizing: border-box }
+    body { margin: 0; background: #1e1612; color: #f4eeea; font: 16px system-ui, sans-serif }
+    main { max-width: 34rem; margin: auto; padding: 1.5rem 1rem }
+    h1 { margin: 0 0 1rem }
+    h2 { font-size: 1.15rem; margin: 0 0 .6rem }
+    section { background: #2c221d; border: 1px solid #5a4436; border-radius: .75rem; padding: 1rem; margin-bottom: 1rem }
+    input, button { width: 100%; border-radius: .5rem; padding: .75rem; font: inherit; margin-top: .5rem }
+    input { background: #1e1612; color: inherit; border: 1px solid #957465 }
+    button { background: #ff8b33; color: #211813; font-weight: 700; border: none }
+    button:disabled { opacity: .55 }
+    progress { width: 100%; accent-color: #ff8b33 }
+    p { margin: .5rem 0 }
+    video { display: block; max-width: 100%; max-height: 55vh; margin-bottom: 1rem }
+  </style>
+</head>
+<body>
+<main>
+  <h1>PeakCut Mobile</h1>
+  <section>
+    <h2>Créditos do Modal</h2>
+    <p id="credits">Consultando consumo…</p>
+    <a id="login" href="/login" style="color:#ffaf71" hidden>Entrar no PeakCut</a>
+    <progress id="meter" max="100" hidden aria-label="Uso mensal do Modal"></progress>
+  </section>
+  <section>
+    <h2>Gerar clipes</h2>
+    <form id="job-form">
+      <label for="url">Link do VOD finalizado</label>
+      <input id="url" type="url" maxlength="500" required placeholder="https://…" autocomplete="off">
+      <button id="submit" disabled>Gerar clipes</button>
+    </form>
+    <p id="notice" role="alert"></p>
+  </section>
+  <section>
+    <h2>Último VOD</h2>
+    <p id="job" role="status">Carregando…</p>
+    <div id="clips"></div>
+  </section>
+</main>
+<script>
+  const byId = id => document.getElementById(id);
+  const formatUsd = new Intl.NumberFormat("pt-BR", {style:"currency", currency:"USD"});
+  const form = byId("job-form"), button = byId("submit"), notice = byId("notice"), meter = byId("meter");
+  let shown = "", timer, submitting = false;
+
+  async function refresh() {
+    clearTimeout(timer);
+    let active = false;
+    try {
+      const response = await fetch("/status");
+      byId("login").hidden = response.status !== 401;
+      if (!response.ok) throw new Error();
+      const {usage, job} = await response.json();
+      active = job.status === "running";
+      const hasValue = Number.isFinite(usage.used);
+      if (hasValue) {
+        const percent = 100 * usage.used / usage.limit;
+        meter.value = Math.min(100, percent);
+        byId("credits").textContent =
+          `${percent.toLocaleString("pt-BR", {maximumFractionDigits:1})}% usado · ${formatUsd.format(usage.used)} de ${formatUsd.format(usage.limit)} · ${formatUsd.format(Math.max(0, usage.limit - usage.used))} restantes` +
+          (usage.available ? "" : " · Último valor disponível");
+      } else byId("credits").textContent = "Consumo indisponível";
+      meter.hidden = !hasValue;
+      button.disabled = submitting || active || !usage.available || usage.used >= 24;
+      byId("job").textContent = ({
+        running:"Processando na nuvem. Você pode fechar esta página.",
+        done:job.clips?.length ? `${job.clips.length} clipe(s) pronto(s).` : "Análise concluída sem clipes.",
+        error:job.error || "O processamento parou."
+      })[job.status] || "Nenhum VOD enviado.";
+      const key = JSON.stringify([job.id, job.clips]);
+      if (key !== shown) {
+        shown = key;
+        byId("clips").replaceChildren();
+        for (const clip of job.clips || []) {
+          const title = document.createElement("p"), video = document.createElement("video");
+          title.textContent = clip.title || "Clipe";
+          video.src = `/clips/${encodeURIComponent(job.id)}/${encodeURIComponent(clip.file)}`;
+          video.controls = true;
+          video.playsInline = true;
+          video.preload = "none";
+          byId("clips").append(title, video);
+        }
+      }
+    } catch {
+      button.disabled = true;
+      byId("job").textContent = "O painel está indisponível. Tente recarregar.";
+    }
+    if (!document.hidden) timer = setTimeout(refresh, active ? 15000 : 60000);
+  }
+
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (submitting) return;
+    submitting = button.disabled = true;
+    notice.textContent = "";
+    try {
+      const response = await fetch("/jobs", {
+        method:"POST",
+        headers:{"Content-Type":"application/json", "X-PeakCut-Mobile":"1"},
+        body:JSON.stringify({url:byId("url").value.trim()})
+      });
+      if (!response.ok) {
+        const body = await response.json();
+        throw new Error(typeof body.detail === "string" ? body.detail : "Não foi possível enviar o VOD.");
+      }
+      form.reset();
+    } catch (error) {
+      notice.textContent = error.message;
+    } finally {
+      submitting = false;
+      await refresh();
+    }
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) clearTimeout(timer);
+    else refresh();
+  });
+  refresh();
+</script>
+</body>
+</html>

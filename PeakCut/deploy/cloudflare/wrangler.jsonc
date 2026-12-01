@@ -1,0 +1,9 @@
+{
+  "name": "peakcut-mobile",
+  "compatibility_date": "2026-11-30",
+  "main": "worker.mjs",
+  "workers_dev": true,
+  "preview_urls": false,
+  "build": { "command": "node prepare.mjs" },
+  "assets": { "directory": "./public", "run_worker_first": ["/login", "/status", "/jobs", "/clips/*"] }
+}

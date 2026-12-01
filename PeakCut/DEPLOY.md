@@ -63,8 +63,9 @@ Without SMTP on an HTTPS site, no reset emails can be sent.
 ### Mobile pilot
 
 The separate Modal pilot is in `deploy/modal_pilot.py`. It processes one
-finished VOD of up to 15 minutes, in Portuguese, and keeps the results in the
-private `peakcut-mobile-pilot` volume. It uses the existing PeakCut engine and
+finished VOD of up to 16 hours, in Portuguese, and keeps the results in the
+private `peakcut-mobile-pilot` volume. The first long test targets a full
+15-hour VOD with a six-hour execution timeout. It uses the existing PeakCut engine and
 has no connected posting accounts. The installer, mobile queue and Drive
 upload are separate from this worker test.
 
@@ -80,7 +81,7 @@ modal run --detach deploy/modal_pilot.py --url "https://your-video-link"
 This starts paid-metered compute. The local runner requires the billing
 summary to be below US$24, leaving room below the workspace's US$25 limit.
 Check the configured workspace budget in Modal before starting. Review the
-result and billed cost before increasing the VOD length.
+result, elapsed time and billed cost before running another batch.
 
 - For a persistent VM deployment instead of Modal, follow the steps below.
 - Start with one Linux VM and one VOD worker. Set `PEAKCUT_JOB_WORKERS=1`,

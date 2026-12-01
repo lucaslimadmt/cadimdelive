@@ -12,7 +12,9 @@ import modal
 ROOT = Path(__file__).resolve().parents[1]
 STATE = "/peakcut-pilot"
 APP_SOURCE = "/opt/peakcut"
-MAX_PILOT_SECONDS = 15 * 60
+MAX_PILOT_HOURS = 16
+MAX_PILOT_SECONDS = MAX_PILOT_HOURS * 3600
+WORKER_TIMEOUT_SECONDS = 6 * 3600
 PILOT_USAGE_CUTOFF = Decimal("24")
 
 app = modal.App("peakcut-mobile-pilot", tags={"project": "peakcut-mobile"})
@@ -29,7 +31,7 @@ image = (
         "PEAKCUT_ASR_THREADS": "2",
         "PEAKCUT_FETCH_MODEL": "0",
         "PEAKCUT_UPDATE_CHECK": "0",
-        "PEAKCUT_MAX_VIDEO_HOURS": str(MAX_PILOT_SECONDS / 3600),
+        "PEAKCUT_MAX_VIDEO_HOURS": str(MAX_PILOT_HOURS),
     })
 )
 
@@ -43,11 +45,12 @@ def validate_input(url, metadata):
         raise ValueError("O piloto aceita um VOD finalizado.")
     duration = metadata.get("duration")
     if not duration or not 0 < duration <= MAX_PILOT_SECONDS:
-        raise ValueError("Para este primeiro teste, use um vídeo de até 15 minutos.")
+        raise ValueError(f"Use um VOD com duração confirmada de até {MAX_PILOT_HOURS} horas.")
 
 
 @app.function(
-    image=image, cpu=(2, 2), memory=(8192, 8192), timeout=1800, max_containers=1,
+    image=image, cpu=(2, 2), memory=(16384, 16384),
+    timeout=WORKER_TIMEOUT_SECONDS, max_containers=1,
     volumes={STATE: volume}, secrets=[modal.Secret.from_name("peakcut-mobile-ai")],
 )
 def process_vod(url: str) -> dict:
@@ -66,7 +69,7 @@ def process_vod(url: str) -> dict:
         render.install_fonts()
         job = jobs.create(
             {"type": "url", "url": url, "name": url},
-            {"lang": "pt", "cap_lang": "pt", "max_clips": 3},
+            {"lang": "pt", "cap_lang": "pt"},
             enqueue=False,
         )
         try:

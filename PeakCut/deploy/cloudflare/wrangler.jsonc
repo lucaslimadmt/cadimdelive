@@ -4,6 +4,7 @@
   "main": "worker.mjs",
   "workers_dev": true,
   "preview_urls": false,
+  "vars": { "PEAKCUT_BACKEND_ORIGIN": "https://cadimdelive--peakcut-full.us-east.modal.run" },
   "build": { "command": "node prepare.mjs" },
-  "assets": { "directory": "./public", "run_worker_first": ["/login", "/status", "/jobs", "/clips/*"] }
+  "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": ["/", "/app", "/app/*", "/api/*", "/login", "/auth/*", "/media/*", "/pub/*"] }
 }
